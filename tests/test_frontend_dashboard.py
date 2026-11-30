@@ -33,6 +33,16 @@ def test_landing_report_assets_and_hero_image_are_served():
     assert "fonts.googleapis.com" not in styles.text
 
 
+def test_dashboard_without_trailing_slash_serves_spa_page():
+    with TestClient(app) as client:
+        page = client.get("/dashboard")
+
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert 'data-route-page="landing"' in page.text
+    assert "Look closer." in page.text
+
+
 def test_each_frontend_route_supports_direct_navigation_and_refresh():
     assessment_id = uuid4()
     routes = [

@@ -392,6 +392,9 @@ def test_without_manual_registration_ocr_extracts_leading_noise_and_looks_up_pla
     app.dependency_overrides[get_ocr_client] = lambda: ocr
     app.dependency_overrides[get_vehicle_registration_provider] = lambda: lookup
 
+    # First run: OCR extracts the normalized candidate from leading noise, but an
+    # OCR reading alone is not consent - vehicle lookup must stay gated until the
+    # user explicitly confirms the registration number.
     response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
         json={"image_ids": image_ids},
@@ -401,8 +404,27 @@ def test_without_manual_registration_ocr_extracts_leading_noise_and_looks_up_pla
     stages = response.json()["stages"]
     assert stages["ocr"]["status"] == "available"
     assert ocr.calls == 1
+    assert lookup.registrations == []
+    lookup_stage = stages["vehicle_details_lookup"]
+    assert lookup_stage["status"] == "unavailable"
+    assert lookup_stage["errors"][0]["code"] == "registration_needs_confirmation"
+    assert lookup_stage["result"]["registration_number_candidate"] == "RJ45CA1879"
+
+    # Explicit confirmation records a manual registration, permitting lookup on a
+    # later run.
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
+
+    continued = client.post(
+        f"/api/v1/assessments/{assessment_id}/workflow",
+        json={"image_ids": image_ids},
+    )
+    assert continued.status_code == 200
+    assert continued.json()["stages"]["vehicle_details_lookup"]["status"] == "available"
     assert lookup.registrations == ["RJ45CA1879"]
-    assert stages["vehicle_details_lookup"]["status"] == "available"
 
 
 def test_invalid_manual_registration_returns_validation_error_without_ocr_fallback(
@@ -613,6 +635,12 @@ def test_workflow_endpoint_runs_available_stages_and_returns_report(workflow_cli
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
     assessment_id, image_ids = _create_workflow_assessment_with_images(workflow_client, image_count=2)
 
+    # Confirm the OCR candidate explicitly so the lookup/pricing stages are reached.
+    assert workflow_client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    ).status_code == 200
+
     response = workflow_client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
         json={"image_ids": image_ids, "vehicle": _price_vehicle_payload()},
@@ -624,13 +652,12 @@ def test_workflow_endpoint_runs_available_stages_and_returns_report(workflow_cli
     assert [body["stages"][name]["status"] for name in (
         "ocr", "vehicle_details_lookup", "damage_detection", "pricing", "report"
     )] == [
-        "available",
+        "skipped",
         "available",
         "completed_with_findings",
         "available",
         "available",
     ]
-    assert len(body["stages"]["ocr"]["result"]) == 2
     assert body["stages"]["damage_detection"]["result"]["processed_count"] == 2
     assert body["stages"]["pricing"]["result"]["amount"] is None
     assert body["stages"]["pricing"]["result"]["valuation_status"] == "withheld_insufficient_adjustment_evidence"
@@ -642,6 +669,11 @@ def test_workflow_enabled_lookup_fills_only_returned_pricing_features(workflow_c
     client = workflow_client
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
 
     class RecordingVehicleLookup:
         provider_name = "mock_recording_vehicle_details"
@@ -699,6 +731,11 @@ def test_workflow_lookup_failure_is_explained_in_persisted_report(workflow_clien
     client = workflow_client
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
 
     class UnavailableLookup:
         def lookup(self, _registration_number):
@@ -724,6 +761,13 @@ def test_workflow_lookup_failure_is_explained_in_persisted_report(workflow_clien
 def test_workflow_disabled_lookup_is_not_called_and_missing_features_are_reported(workflow_client, monkeypatch):
     client = workflow_client
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
+    # Confirm the OCR candidate first so the workflow reaches the provider-disabled
+    # gate instead of stopping at the confirmation gate.
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", False)
 
     class CountingLookup:
@@ -771,6 +815,11 @@ def test_workflow_manual_vehicle_corrections_are_persisted_and_used(workflow_cli
     client = workflow_client
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
 
     initial = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
@@ -818,6 +867,12 @@ def test_workflow_manual_vehicle_corrections_are_persisted_and_used(workflow_cli
 def test_workflow_can_be_completed_after_missing_vehicle_details_are_supplied(workflow_client, monkeypatch):
     client = workflow_client
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
+    # Confirm the OCR candidate once so the later (enabled) run can reach pricing.
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", False)
 
     incomplete = client.post(
@@ -848,6 +903,13 @@ def test_workflow_price_model_failure_is_distinct_and_saved_in_report(workflow_c
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
     client = workflow_client
     assessment_id, image_ids = _create_workflow_assessment_with_images(client)
+    # Confirm the OCR candidate so the workflow reaches the real price provider
+    # failure path instead of stopping earlier at the confirmation gate.
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
 
     class BrokenPrice:
         def predict(self, _vehicle):
@@ -870,7 +932,8 @@ def test_workflow_price_model_failure_is_distinct_and_saved_in_report(workflow_c
 
 def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workflow_client, monkeypatch):
     monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", True)
-    assessment_id, image_ids = _create_workflow_assessment_with_images(workflow_client, image_count=2)
+    client = workflow_client
+    assessment_id, image_ids = _create_workflow_assessment_with_images(client, image_count=2)
 
     class IntermittentOCR:
         provider_name = "mock_intermittent_ocr"
@@ -885,7 +948,9 @@ def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workfl
             return OCRRecognition("RJ45CA1879", 0.98)
 
     app.dependency_overrides[get_ocr_client] = lambda: IntermittentOCR()
-    response = workflow_client.post(
+    # First run: one OCR call fails and the other completes with a candidate; the
+    # successful stages (damage, report) are preserved even though OCR is partial.
+    response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
         json={"image_ids": image_ids, "vehicle": _price_vehicle_payload()},
     )
@@ -897,12 +962,29 @@ def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workfl
     assert len(body["stages"]["ocr"]["result"]) == 1
     assert body["stages"]["ocr"]["errors"][0]["code"] == "provider_unavailable"
     assert body["stages"]["damage_detection"]["status"] == "completed_with_findings"
-    assert body["stages"]["pricing"]["status"] == "available"
     assert body["stages"]["report"]["status"] == "available"
     report_data = body["stages"]["report"]["result"]["report_data"]
     assert report_data["stages"]["ocr"]["status"] == "partial"
     assert report_data["stages"]["ocr"]["result_count"] == 1
     assert {item["status"] for item in report_data["ocr_results"]} == {"completed", "unavailable"}
+
+    # After explicit confirmation of the OCR candidate, the next run reaches the
+    # vehicle-lookup and pricing stages.
+    confirmed = client.post(
+        f"/api/v1/assessments/{assessment_id}/registration-number",
+        json={"registration_number": "RJ45CA1879"},
+    )
+    assert confirmed.status_code == 200
+
+    continued = client.post(
+        f"/api/v1/assessments/{assessment_id}/workflow",
+        json={"image_ids": image_ids, "vehicle": _price_vehicle_payload()},
+    )
+    assert continued.status_code == 200
+    continued_body = continued.json()
+    assert continued_body["stages"]["vehicle_details_lookup"]["status"] == "available"
+    assert continued_body["stages"]["pricing"]["status"] == "available"
+    assert continued_body["stages"]["report"]["status"] == "available"
 
 
 def test_workflow_endpoint_marks_unconfigured_providers_unavailable(workflow_client):

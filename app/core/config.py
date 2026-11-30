@@ -67,8 +67,13 @@ class Settings(BaseSettings):
     damage_gradio_resize_flag: bool = False
     damage_gradio_timeout_seconds: int = Field(default=120, gt=0, le=600)
     vehicle_lookup_enabled: bool = False
+    # Primary registration lookup provider (VehicleX).
     vehicle_lookup_base_url: str = "https://vehiclex.profilework239.workers.dev/"
     vehicle_lookup_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
+    # Fallback registration lookup provider (GB Systems). Controlled independently.
+    vehicle_lookup_fallback_enabled: bool = True
+    vehicle_lookup_fallback_base_url: str = "https://admin.gbssystems.com/api/vehicle.php"
+    vehicle_lookup_fallback_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
     challan_lookup_enabled: bool = False
     challan_lookup_base_url: str = "https://challan-info-new-abhigyan.vercel.app/challaninfo"
     challan_lookup_timeout_seconds: float = Field(default=10.0, gt=0, le=30)

@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Frontend build output (Vercel) - may contain deployment-specific API base
+frontend/.vercel-dist/
+
 # Python virtual environments and generated files
 .venv/
 backend/.venv/

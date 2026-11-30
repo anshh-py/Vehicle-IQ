@@ -15,6 +15,7 @@ from app.api.v1.ocr import router as assessment_ocr_router
 from app.api.v1.pricing import router as assessment_pricing_router
 from app.api.v1.reports import router as assessment_reports_router
 from app.api.v1.vehicle_lookup import router as assessment_vehicle_lookup_router
+from app.api.v1.vehicle_registration import router as vehicle_registration_router
 from app.api.v1.workflow import router as assessment_workflow_router
 from app.core.config import settings, validate_production_settings
 from app.core.observability import RequestObservabilityMiddleware
@@ -63,6 +64,7 @@ app.include_router(assessment_ocr_router)
 app.include_router(assessment_pricing_router)
 app.include_router(assessment_reports_router)
 app.include_router(assessment_vehicle_lookup_router)
+app.include_router(vehicle_registration_router)
 app.include_router(assessment_workflow_router)
 
 
@@ -78,6 +80,8 @@ def frontend_page():
 @app.get("/inspect", include_in_schema=False)
 @app.get("/how-it-works", include_in_schema=False)
 @app.get("/sample-report", include_in_schema=False)
+@app.get("/lookup", include_in_schema=False)
+@app.get("/dashboard", include_in_schema=False)
 def frontend_landing_pages():
     return frontend_page()
 
@@ -110,3 +114,8 @@ def health_ready(db: Session = Depends(get_db)):
 
 
 app.mount("/dashboard", StaticFiles(directory=FRONTEND_DIR, html=True), name="dashboard")
+
+# Serve the SPA's static assets (styles.css, app.js, assets/*) at the root so the
+# index.html relative references resolve when the page is served from "/", "/lookup",
+# etc. Registered last so it never shadows the API routers or the frontend page routes.
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend-static")

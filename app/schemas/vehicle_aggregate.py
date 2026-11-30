@@ -72,7 +72,8 @@ class NormalizedVehicleRecord(BaseModel):
     registration_number: str | None = None
     status: AggregateStatus = "unavailable"
 
-    # Registration / vehicle specifications (provider: vehiclex_candidate).
+    # Registration / vehicle specifications (provider: VehicleX primary, GB
+    # Systems fallback).
     vehicle_specs: dict[str, object] = Field(default_factory=dict)
 
     # Insurance (currently derived from the registration provider's fields).

@@ -1,0 +1,4 @@
+{
+  "buildCommand": "node build-api-config.mjs",
+  "outputDirectory": ".vercel-dist"
+}

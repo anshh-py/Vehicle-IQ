@@ -1,7 +1,36 @@
 (() => {
   'use strict';
 
-  const API = `https://vehicle-iq-8wzk.onrender.com/api/v1/assessments`;
+  // Base of the FastAPI backend. Defaults to the current page origin, so local
+  // development (where FastAPI serves this frontend) hits the local backend.
+  // A deployment such as Vercel can override this by exposing
+  // VEHICLE_IQ_API_BASE as window.__VEHICLE_IQ_API_BASE__ before this script
+  // runs; the value is used as-is with trailing slashes stripped.
+  const API_BASE = (window.__VEHICLE_IQ_API_BASE__ || window.location.origin).replace(/\/+$/, '');
+  const API = `${API_BASE}/api/v1/assessments`;
+  const LOOKUP_API = `${API_BASE}/api/v1/vehicle`;
+  const LOOKUP_DEMO = {
+    status: 'available',
+    registration_number: 'RJ29CA2093',
+    vehicle_specs: {
+      rto: 'Jaipur', make: 'Maruti Suzuki', model: 'Swift', variant: 'ZXI',
+      fuel_type: 'Petrol', vehicle_class: 'LMV', transmission: 'Manual',
+      engine_cc: 1197, seats: 5, max_power_bhp: 89, mileage_kmpl: 22.3,
+      owner_count: 1,
+    },
+    dates: {
+      registration_date: '2021-04-12', fitness_date: '2026-04-11',
+      puc_date: '2024-10-15', insurance_expiry: '2024-06-30',
+    },
+    fastag: {
+      status: 'available', provider: 'vehiclex_candidate',
+      issuing_bank: 'HDFC Bank', issue_date: '2021-05-01', vehicle_class: 'LMV',
+    },
+    challan: {
+      status: 'available', provider: 'challan_candidate', records: 0,
+      total_amount_inr: 0, pending_amount_inr: 0, unpaid_count: 0,
+    },
+  };
   const form = document.getElementById('inspection-form');
   const photoInput = document.getElementById('photo-input');
   const photoGrid = document.getElementById('photo-grid');
@@ -78,6 +107,7 @@
       inspection: 'Review in progress — Vehicle IQ',
       report: 'Your inspection report — Vehicle IQ',
       how: 'How it works — Vehicle IQ',
+      lookup: 'Vehicle Lookup — Vehicle IQ',
       error: 'Review unavailable — Vehicle IQ',
     };
     document.title = titles[name] || titles.error;
@@ -404,7 +434,7 @@
     }
     content.append(facts);
     if (sampleReportActive) {
-      content.append(node('p', 'quiet-copy', 'This sample includes no OCR output and does not identify a real vehicle.'));
+      content.append(node('p', 'quiet-copy', 'Synthetic demonstration: vehicle identity and OCR detail are illustrative, not from a real document.'));
       return;
     }
     const lookupMessages = {
@@ -486,8 +516,7 @@
     const [status, tone] = cleanStatus(stage.status);
     setResultStatus('condition-status', status, tone);
     if (sampleReportActive) {
-      content.append(node('p', 'quiet-copy', 'No damage inference is included in this illustrative sample.'));
-      return;
+      content.append(node('p', 'quiet-copy', 'Synthetic demonstration: damage findings below are illustrative model outputs, not a live inference, and were not detected on the reference photographs shown.'));
     }
     const reportData = workflow.stages?.report?.result?.report_data || {};
     const condition = reportData.condition_assessment || {};
@@ -522,7 +551,20 @@
       ...scans.map(scan => scan.image_id).filter(Boolean),
       ...imageResults.map(scan => scan.image_id).filter(Boolean),
     ])];
-    if (!orderedIds.length) {
+    let visibleIds = orderedIds;
+    if (!sampleReportActive) {
+      // Real assessment: Condition Review shows only photos tied to actual damage
+      // findings. Normal photos and photos with no damage are not displayed here.
+      const findingImageIds = new Set(allFindings.map(f => f.image_id).filter(Boolean));
+      visibleIds = orderedIds.filter(id => findingImageIds.has(id));
+      if (!visibleIds.length) {
+        const emptyFindings = node('div', 'empty-findings');
+        emptyFindings.append(node('span', '', '•'), node('p', 'quiet-copy', 'No damage was detected in the uploaded photos, so no damage findings are shown in Condition Review.'));
+        content.append(emptyFindings);
+        return;
+      }
+    }
+    if (!visibleIds.length) {
       const emptyFindings = node('div', 'empty-findings');
       emptyFindings.append(node('span', '', '•'), node('p', 'quiet-copy', 'No uploaded image evidence is available for this review.'));
       content.append(emptyFindings);
@@ -531,7 +573,7 @@
 
     const cardList = node('div', 'condition-image-list');
     const svgNamespace = 'http://www.w3.org/2000/svg';
-    orderedIds.forEach((imageId, index) => {
+    visibleIds.forEach((imageId, index) => {
       const metadata = imageRecords.find(image => image.id === imageId) || {};
       const scan = imageResults.find(item => item.image_id === imageId)
         || scans.find(item => item.image_id === imageId) || {};
@@ -550,13 +592,16 @@
       photo.alt = 'Original submitted vehicle photo ' + (index + 1);
       const photoIndex = imageIds.indexOf(imageId);
       const preview = photoIndex >= 0 ? previewUrls[photoIndex] : null;
+      const metaSrc = metadata.src || metadata.preview_url || null;
       if (preview) photo.src = preview;
+      else if (metaSrc) photo.src = metaSrc;
       else photo.dataset.imageId = imageId;
       const original = node('a', 'condition-original', 'Open original photo');
       original.dataset.imageId = imageId;
       original.target = '_blank';
       original.rel = 'noopener noreferrer';
       if (preview) original.href = preview;
+      else if (metaSrc) original.href = metaSrc;
       const annotation = document.createElementNS(svgNamespace, 'svg');
       annotation.classList.add('damage-annotation-layer');
       annotation.setAttribute('aria-hidden', 'true');
@@ -591,6 +636,9 @@
         const row = node('div', 'condition-finding');
         row.append(node('strong', '', String(finding.damage_type || 'Visible finding').replace(/_/g, ' ')));
         if (finding.severity) row.append(node('span', 'finding-severity', String(finding.severity).replace(/_/g, ' ')));
+        if (finding.repair_cost_inr != null && Number.isFinite(Number(finding.repair_cost_inr))) {
+          row.append(node('span', 'finding-repair-cost', 'Estimated repair ' + money(finding.repair_cost_inr)));
+        }
         const description = finding.description || (finding.component
           ? 'Part: ' + finding.component
           : 'Part or precise location was not identified by the model.');
@@ -629,6 +677,28 @@
       cardList.append(card);
     });
     content.append(cardList);
+    const repairTotal = allFindings.reduce((sum, finding) => {
+      const cost = Number(finding.repair_cost_inr);
+      return sum + (Number.isFinite(cost) && cost > 0 ? cost : 0);
+    }, 0);
+    if (repairTotal > 0) {
+      const breakdown = node('div', 'repair-breakdown');
+      breakdown.append(node('h4', '', 'Estimated repair cost breakdown'));
+      const rows = node('ul', 'repair-breakdown-list');
+      allFindings.forEach(finding => {
+        const cost = Number(finding.repair_cost_inr);
+        if (!Number.isFinite(cost) || cost <= 0) return;
+        const row = node('li', '');
+        row.append(node('span', '', String(finding.damage_type || 'Visible finding').replace(/_/g, ' ')));
+        row.append(node('span', 'repair-breakdown-cost', money(cost)));
+        rows.append(row);
+      });
+      breakdown.append(rows);
+      breakdown.append(node('div', 'repair-breakdown-total', 'Total estimated repairs · ' + money(repairTotal)));
+      content.append(breakdown);
+    } else if (!sampleReportActive && allFindings.length) {
+      content.append(node('p', 'quiet-copy', 'Estimated repair costs are not available for these findings.'));
+    }
     content.append(node('p', 'quiet-copy', 'Findings are model outputs, not a substitute for an in-person inspection.'));
   }
   function pricingNeedsFeatures(stage) {
@@ -900,13 +970,35 @@
   }
 
 
+  function recommendationStatusLabel(status) {
+    const rec = String(status || '').trim().toLowerCase();
+    if (rec === 'negotiate') return { label: 'NEGOTIATE', tone: '' };
+    if (rec === 'buy') return { label: 'BUY', tone: '' };
+    if (rec === 'avoid') return { label: 'AVOID', tone: 'warn' };
+    if (rec === 'insufficient_evidence' || rec === 'insufficient evidence') return { label: 'INSUFFICIENT EVIDENCE', tone: 'warn' };
+    if (rec === 'further_inspection' || rec === 'further inspection') return { label: 'INSPECTION REQUIRED', tone: 'warn' };
+    return null;
+  }
+
   function renderRecommendation(workflow) {
     const content = $('recommendation-content');
     content.replaceChildren();
     const reportStage = workflow.stages?.report;
     const report = reportStage?.result?.report_data;
     const recommendation = report?.buyer_recommendation;
-    const [status, tone] = cleanStatus(reportStage?.status);
+    // Status badge should reflect the recommendation, not raw pipeline availability.
+    // This avoids a misleading 'Ready' label when further inspection is required.
+    let status;
+    let tone = '';
+    if (recommendation?.status) {
+      const mapped = recommendationStatusLabel(recommendation.status);
+      if (mapped) { status = mapped.label; tone = mapped.tone; }
+      else { const [s, t] = cleanStatus(reportStage?.status); status = s; tone = t; }
+    } else {
+      const [s, t] = cleanStatus(reportStage?.status);
+      status = s;
+      tone = t;
+    }
     if (reportStage) setResultStatus('report-status', status, tone);
     if (!recommendation) {
       content.append(node('p', 'quiet-copy', 'The summary could not be prepared. The results above reflect only completed checks.'));
@@ -914,8 +1006,9 @@
     }
     const box = node('div', 'recommendation-box');
     box.dataset.kind = recommendation.status || 'insufficient_evidence';
-    if (recommendation.risk_level === 'high') {
-      box.append(node('span', 'recommendation-risk', 'High risk'));
+    const riskLabel = String(recommendation.risk_level || '').replace(/_/g, ' ').trim();
+    if (riskLabel) {
+      box.append(node('span', 'recommendation-risk', riskLabel + ' risk'));
     }
     box.append(node('h4', '', (recommendation.status || 'insufficient_evidence').replace(/_/g, ' ')));
     box.append(node('p', '', recommendation.explanation || 'No recommendation explanation was returned.'));
@@ -989,7 +1082,7 @@
     const reportData = report || {};
     const registration = submittedRegistration || reportData.assessment?.registration_number;
     $('report-subtitle').textContent = sampleReportActive
-      ? 'Synthetic demonstration content only · no real photos or vehicle assessment.'
+      ? 'Synthetic demonstration: fictional vehicle, photos, findings, and prices. No live data queried.'
       : registration
       ? `Registration reference: ${registration}. Check all details against the original documents.`
       : `${imageIds.length} photo${imageIds.length === 1 ? '' : 's'} reviewed. Vehicle identity details were not provided.`;
@@ -1003,6 +1096,29 @@
     const marketRegion = document.createElement('section');
     marketRegion.className = 'market-unavailable';
     const marketCopy = node('div', '');
+    const listingPrices = marketListings.map(listing => Number(listing.asking_price_inr || listing.advertised_price_inr)).filter(Number.isFinite);
+    if (listingPrices.length) {
+      const chart = node('div', 'market-chart');
+      chart.append(node('h4', '', 'Market comparison · synthetic listings'));
+      const cap = Math.max(...listingPrices, Number(estimate) || 0, Number(recommendation.asking_price_inr) || 0);
+      const bar = (label, value, tone) => {
+        if (!Number.isFinite(Number(value))) return;
+        const row = node('div', 'market-chart-row');
+        const barTrack = node('div', 'market-chart-track');
+        const fill = node('div', `market-chart-fill ${tone || ''}`);
+        fill.style.width = Math.round((Number(value) / cap) * 100) + '%';
+        barTrack.append(fill);
+        row.append(node('span', 'market-chart-label', label), barTrack, node('span', 'market-chart-value', money(value)));
+        chart.append(row);
+      };
+      let minListing = Math.min(...listingPrices);
+      let maxListing = Math.max(...listingPrices);
+      bar('Lowest listing', minListing, '');
+      bar('Highest listing', maxListing, '');
+      bar('Condition-adjusted estimate', estimate, 'accent');
+      bar("Seller's asking", recommendation.asking_price_inr, 'warn');
+      marketCopy.append(chart);
+    }
     const listingList = node('ul', 'market-listings');
     marketListings.forEach(listing => {
       const label = marketPriceLabel(
@@ -1088,63 +1204,770 @@
     };
   }
 
+  function svgDataUri(markup) {
+    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+  }
+
+  function sampleCarSvg(kind) {
+    const paper = '<rect width="360" height="220" fill="#0e1520"/>';
+    let svg = '';
+    if (kind === 'front' || kind === 'bumper-damage') {
+      svg = paper +
+        '<path d="M92 176 L118 58 L242 58 L268 176 Z" fill="#dce3e7" stroke="#2f363c" stroke-width="3"/>' +
+        '<rect x="126" y="72" width="48" height="28" rx="14" fill="#a7c6dd"/>' +
+        '<rect x="186" y="72" width="48" height="28" rx="14" fill="#a7c6dd"/>' +
+        '<rect x="118" y="56" width="124" height="10" fill="#2f363c"/>' +
+        '<rect x="144" y="118" width="72" height="32" rx="4" fill="#eef3f5" stroke="#2f363c"/>' +
+        '<rect x="120" y="174" width="120" height="26" rx="6" fill="#b9c5cc" stroke="#2f363c"/>' +
+        '<circle cx="140" cy="198" r="14" fill="#20252a"/><circle cx="220" cy="198" r="14" fill="#20252a"/>' +
+        '<text x="180" y="140" font-size="11" fill="#2f363c" text-anchor="middle">DEMO</text>';
+      if (kind === 'bumper-damage') {
+        svg += '<ellipse cx="180" cy="186" rx="26" ry="12" fill="rgba(216,75,55,0.35)" stroke="#d84b37" stroke-width="3"/>' +
+          '<path d="M164 182 l-8 -6 M168 190 l-10 -4 M192 182 l8 -6" stroke="#d84b37" stroke-width="3" stroke-linecap="round"/>';
+      }
+    } else if (kind === 'rear' || kind === 'rear-scratch') {
+      svg = paper +
+        '<path d="M94 176 L112 62 L248 62 L266 176 Z" fill="#dce3e7" stroke="#2f363c" stroke-width="3"/>' +
+        '<rect x="132" y="76" width="40" height="30" rx="8" fill="#e04f45"/>' +
+        '<rect x="188" y="76" width="40" height="30" rx="8" fill="#e04f45"/>' +
+        '<rect x="146" y="120" width="68" height="34" rx="4" fill="#eef3f5" stroke="#2f363c"/>' +
+        '<rect x="122" y="174" width="116" height="26" rx="6" fill="#b9c5cc" stroke="#2f363c"/>' +
+        '<circle cx="140" cy="198" r="14" fill="#20252a"/><circle cx="220" cy="198" r="14" fill="#20252a"/>' +
+        '<text x="180" y="142" font-size="11" fill="#2f363c" text-anchor="middle">DEMO</text>';
+      if (kind === 'rear-scratch') {
+        svg += '<path d="M196 108 l30 -18 M192 118 l36 -22 M214 130 l26 -16" stroke="#d84b37" stroke-width="4" stroke-linecap="round" opacity="0.85"/>';
+      }
+    } else if (kind === 'left' || kind === 'right' || kind === 'door-dent') {
+      svg = paper +
+        '<path d="M66 150 L66 74 L116 58 L236 54 L312 68 L328 90 L328 150 Z" fill="#dce3e7" stroke="#2f363c" stroke-width="3"/>' +
+        '<rect x="138" y="64" width="70" height="36" rx="9" fill="#a7c6dd"/>' +
+        '<rect x="228" y="66" width="62" height="34" rx="9" fill="#a7c6dd"/>' +
+        '<path d="M82 82 L114 74 L132 98 L82 98 Z" fill="#c4cdd3" stroke="#2f363c"/>' +
+        '<circle cx="126" cy="158" r="18" fill="#20252a"/><circle cx="286" cy="158" r="18" fill="#20252a"/>' +
+        '<path d="M126 150 L286 150" stroke="#2f363c" stroke-width="12"/>';
+      if (kind === 'door-dent') {
+        svg += '<ellipse cx="180" cy="104" rx="20" ry="13" fill="rgba(216,75,55,0.3)" stroke="#d84b37" stroke-width="3"/>';
+      }
+    } else if (kind === 'interior') {
+      svg = paper +
+        '<path d="M44 176 Q86 62 180 62 Q274 62 316 176 Z" fill="#39424a"/>' +
+        '<rect x="66" y="96" width="228" height="42" rx="14" fill="#222a30" stroke="#4a555e"/>' +
+        '<circle cx="180" cy="72" r="28" fill="none" stroke="#14191e" stroke-width="11"/>' +
+        '<circle cx="180" cy="72" r="15" fill="#14191e"/>' +
+        '<path d="M118 146 v44 h60 v-44 Z" fill="#2c343b"/>' +
+        '<path d="M182 146 v44 h60 v-44 Z" fill="#2c343b"/>' +
+        '<rect x="70" y="112" width="46" height="14" rx="4" fill="#4a555e"/>' +
+        '<rect x="244" y="112" width="46" height="14" rx="4" fill="#4a555e"/>';
+    }
+    return svgDataUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220">' + svg + '</svg>');
+  }
+
   function illustrativeSampleReport() {
     const vehicle = {
       make: 'Maruti Suzuki', model: 'Swift', variant: 'VXi', registration_year: 2021,
       odometer_km: 42000, fuel_type: 'petrol', transmission: 'manual', seller_type: 'Individual',
       mileage_kmpl: 21.5, engine_cc: 1197, max_power_bhp: 88.5, seats: 5, owner_count: 1,
+      colour: 'Pearl White', registration_date: '2021-06-15',
+      insurance_expiry: '2024-06-14', puc_valid_until: '2024-05-30',
     };
+    const mkFinding = (id, imageId, damageType, component, severity, confidence, description, cost, box) => ({
+      id, image_id: imageId, damage_type: damageType, component, severity, confidence, description,
+      repair_cost_inr: cost, bounding_box: box,
+    });
+    const frontFinding = mkFinding('sf-front', 'demo-bumper-damage', 'bumper_dent', 'front bumper', 'moderate', 0.91,
+      'Visible dent on the lower front bumper with paint cracking; consistent with a low-speed impact.', 18500, null);
+    const doorFinding = mkFinding('sf-door', 'demo-door-dent', 'door_dent', 'left front door', 'mild', 0.87,
+      'Small crease dent near the front door sill with light surface scratching.', 12000, null);
+    const rearFinding = mkFinding('sf-rear', 'demo-rear-scratch', 'scratch', 'rear bumper', 'minor', 0.84,
+      'Several shallow scratches and scuffs along the rear bumper corner.', 4200, null);
+    const damageFindings = [frontFinding, doorFinding, rearFinding];
+    const cleanScan = (imageId, imageType) => ({
+      image_id: imageId, status: 'completed_no_findings', image_type: imageType,
+      inspection_outcome: 'completed_no_findings', findings: [],
+    });
+    const damageImageResults = [
+      { image_id: 'demo-bumper-damage', status: 'completed_with_findings', image_type: 'damage', inspection_outcome: 'completed_with_findings', findings: [frontFinding] },
+      { image_id: 'demo-door-dent', status: 'completed_with_findings', image_type: 'damage', inspection_outcome: 'completed_with_findings', findings: [doorFinding] },
+      cleanScan('demo-front', 'exterior_front'),
+      cleanScan('demo-left', 'exterior_side'),
+      cleanScan('demo-right', 'exterior_side'),
+      cleanScan('demo-interior', 'interior'),
+    ];
+    const imageRecords = [
+      { id: 'demo-front', original_filename: 'front-exterior.jpg', image_type: 'exterior_front', src: './assets/demo/front-exterior.jpg', reference: true },
+      { id: 'demo-left', original_filename: 'left-side.avif', image_type: 'exterior_side', src: './assets/demo/left-side.avif', reference: true },
+      { id: 'demo-right', original_filename: 'right-side.jpg', image_type: 'exterior_side', src: './assets/demo/right-side.jpg', reference: true },
+      { id: 'demo-interior', original_filename: 'dashboard-interior.avif', image_type: 'interior', src: './assets/demo/dashboard-interior.avif', reference: true },
+      { id: 'demo-bumper-damage', original_filename: 'front-bumper-damage.jpg', image_type: 'damage', src: './assets/demo/front-bumper-damage.jpg', reference: true },
+      { id: 'demo-door-dent', original_filename: 'door-dent.jpg', image_type: 'damage', src: './assets/demo/door-dent.jpg', reference: true },
+    ];
+    const lookupDetails = {
+      registration_number: 'DEMO-RJ14-SWIFT-VXI-2021',
+      make: 'Maruti Suzuki', model: 'Swift', variant: 'VXi', manufacturing_year: 2021,
+      fuel_type: 'petrol', transmission: 'manual', vehicle_class: 'Hatchback',
+      rto: 'Jaipur (RJ14)', colour: 'Pearl White', registration_date: '2021-06-15',
+      engine_cc: 1197, max_power_bhp: 88.5, seats: 5, mileage_kmpl: 21.5, owner_count: 1,
+    };
+    const vehicleProvenance = {
+      make: 'vehicle_api', model: 'vehicle_api', variant: 'vehicle_api', registration_year: 'vehicle_api',
+      fuel_type: 'vehicle_api', engine_cc: 'vehicle_api', max_power_bhp: 'vehicle_api',
+      transmission: 'vehicle_api', seats: 'vehicle_api', mileage_kmpl: 'vehicle_api', owner_count: 'vehicle_api',
+    };
+    const marketListings = [
+      { source_url: 'https://example.com/listings/swift-vxi-2021-alpha', asking_price_inr: 545000, year: 2021, variant: 'VXi' },
+      { source_url: 'https://example.com/listings/swift-vxi-2021-beta', asking_price_inr: 532000, year: 2021, variant: 'VXi' },
+      { source_url: 'https://example.com/listings/swift-lxi-2021-gamma', asking_price_inr: 505000, year: 2021, variant: 'LXi' },
+      { source_url: 'https://example.com/listings/swift-vxi-2020-delta', asking_price_inr: 485000, year: 2020, variant: 'VXi' },
+    ];
+    const estimateAmount = '485300.00';
     return {
       id: 'illustrative-sample',
       assessment_id: 'illustrative-sample',
-      status: 'draft',
-      summary: 'Illustrative synthetic sample; not a real assessment.',
-      generated_at: null,
+      status: 'completed',
+      summary: 'Synthetic demonstration case study of a 2021 Maruti Suzuki Swift VXi; not a real inspection.',
+      generated_at: '2024-06-01T10:00:00Z',
       report_data: {
         assessment: {
-          id: 'illustrative-sample', status: 'draft', registration_number: null,
-          vehicle_details: vehicle, asking_price_inr: null,
+          id: 'illustrative-sample', status: 'completed',
+          registration_number: 'DEMO-RJ14-SWIFT-VXI-2021',
+          vehicle_details: vehicle, asking_price_inr: 595000,
         },
-        images: [],
+        images: imageRecords,
         stages: {
-          ocr: { status: 'unavailable', result_count: 0 },
-          damage_detection: { status: 'unavailable', finding_count: 0 },
+          ocr: { status: 'available', result_count: 1 },
+          damage_detection: {
+            status: 'completed_with_findings', finding_count: 3,
+            image_results: damageImageResults,
+          },
           pricing: { status: 'available', estimate_count: 1 },
         },
         condition_assessment: {
-          category: 'inspection_unavailable', inspection_status: 'unavailable',
-          requires_human_review: true, finding_count: 0,
+          category: 'good', inspection_status: 'available',
+          requires_human_review: false, finding_count: 3,
         },
         pricing_decision: {
-          status: 'withheld_inspection_unavailable', pricing_eligible: false,
-          customer_facing_estimate_inr: null,
-          withholding_message: 'Condition assessment unavailable. A reliable condition-adjusted resale estimate cannot be provided.',
-          condition_category: 'inspection_unavailable', human_review_required: true,
+          status: 'provided', pricing_eligible: true,
+          customer_facing_estimate_inr: 485000, condition_category: 'good',
+          condition_adjustment_inr: -34700, repair_deduction_inr: 34700,
+          base_ml_estimate_inr: 520000, human_review_required: false,
+          preliminary_base_estimate_inr: 520000,
         },
-        ocr_results: [],
+        ocr_results: [{ status: 'completed', text: 'DEMO-RJ14-SWIFT-VXI-2021' }],
         registration_lookup_results: [],
-        vehicle_details_lookup: { status: 'unavailable', details: null },
-        damage_findings: [],
+        vehicle_details_lookup: { status: 'available', details: lookupDetails, field_provenance: vehicleProvenance },
+        vehicle_details_provenance: vehicleProvenance,
+        damage_findings: damageFindings,
         price_estimates: [{
-          id: 'illustrative-estimate', amount: '524629.88', currency: 'INR',
+          id: 'demo-estimate', amount: estimateAmount, currency: 'INR',
           method: 'xgboost_pipeline_log1p_expm1',
-          model_name: 'Vehicle IQ research model · synthetic input example',
-          vehicle,
+          model_name: 'Vehicle IQ research model · synthetic demo input',
+          vehicle, provenance: vehicleProvenance,
         }],
         market_valuation: {
-          status: 'unavailable', evidence_count: 0, market_asking_price_range: null,
-          limitations: ['No comparable listings are included in this synthetic sample.'],
+          status: 'available', evidence_count: 4, market_asking_price_range: [510000, 545000],
+          market_research_results: marketListings,
+          limitations: ['All listings are synthetic demonstration data; no live market retrieval was performed.'],
         },
         buyer_recommendation: {
-          status: 'insufficient_evidence', asking_price_inr: null,
-          ml_estimate_inr: '524629.88', absolute_difference_inr: null,
-          difference_percent_of_ml_estimate: null, market_evidence_available: false,
-          explanation: 'This synthetic sample illustrates a research-model estimate separately from unavailable market evidence. No seller asking price is supplied.',
-          next_steps: ['Use the sample only to understand report layout; submit a real assessment for vehicle-specific results.'],
-          limitations: ['All vehicle details are synthetic demonstration inputs.', 'The model estimate is not verified market value.'],
+          status: 'negotiate', asking_price_inr: 595000,
+          ml_estimate_inr: '485000.00', absolute_difference_inr: 110000,
+          difference_percent_of_ml_estimate: 22.68, market_evidence_available: true,
+          negotiation_target_range_inr: [490000, 510000],
+          risk_level: 'medium',
+          explanation: 'The car is in good overall condition with three minor surface defects and a reasonable ownership history, but the seller\'s asking price sits about ₹1.10 lakh above our condition-adjusted estimate. Negotiation is worth pursuing.',
+          next_steps: [
+            'Verify the vehicle documents and registration in person before committing.',
+            'Use the two panel repairs as leverage to negotiate toward ₹4.90–5.10 lakh.',
+            'Arrange a pre-purchase mechanical check of the engine, clutch, and suspension.',
+            'Check the PUC and insurance validity dates; renew before purchase.',
+          ],
+          limitations: [
+            'All vehicle details, photos, findings, and listings are synthetic demonstration data.',
+            'The model estimate and repair costs are illustrative and not verified market value.',
+            'No live provider, listing, or inspection API was queried for this sample.',
+          ],
+        },
+        llm_narrative: {
+          vehicle_overview: 'This is a 2021 Maruti Suzuki Swift VXi, a 1.2L petrol hatchback with a manual transmission. Registration reference (demo): DEMO-RJ14-SWIFT-VXI-2021, Jaipur (RJ14). One owner, 42,000 km on the odometer, Pearl White exterior, and a clean, stock interior.',
+          overall_condition_summary: 'Overall condition is good for its age. The exterior shows three localized cosmetic defects, and the interior and mechanical areas appear well maintained. No evidence of major structural or mechanical issues is present in the provided images.',
+          detected_damage_explanation: 'Three findings were recorded:\n- Front bumper dent (moderate, 91% confidence)\n- Left front door dent (mild, 87% confidence)\n- Rear bumper scratches (minor, 84% confidence)',
+          potential_inspection_risks: 'Repair costs for the identified defects are estimated at around ₹34,700. The front bumper dent may require paint work and the door dent a small panel repair. Recheck the engine, clutch, and suspension for wear at this mileage.',
+          buyer_recommendations: 'Recommendation: NEGOTIATE. The asking price of ₹5.95 lakh exceeds the condition-adjusted estimate of about ₹4.85 lakh. A fair purchase range is ₹4.90–5.10 lakh.',
+          price_estimate_explanation: 'The research model estimate for a well-maintained 2021 Swift VXi is about ₹5.20 lakh. After adjusting for the identified repairs (₹34,700), the condition-adjusted resale estimate is about ₹4.85 lakh.',
+          missing_information_and_limitations: 'This is a synthetic demonstration. No live provider or listing data was queried, and the figures shown are illustrative, not verified market value.',
+          vehicle_identity_and_lookup_summary: 'Vehicle identity details in this sample are synthetic and were not retrieved from a live lookup provider.',
+          market_valuation_explanation: 'Comparable synthetic listings for 2021 Swift hatchbacks range from ₹4.85 lakh to ₹5.45 lakh, with clean examples around ₹5.10–5.45 lakh.',
         },
       },
     };
+  }
+
+  function sampleExtrasShell() {
+    let shell = $('sample-extras');
+    if (!shell) {
+      shell = node('div', 'sample-extras');
+      const footnote = document.querySelector('.report-footnote');
+      if (footnote) footnote.parentNode.insertBefore(shell, footnote);
+      else document.querySelector('#report-shell').append(shell);
+    }
+    return shell;
+  }
+
+  function renderSamplePremium(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const assessment = report.assessment || {};
+    const vehicle = assessment.vehicle_details || {};
+    const decision = report.pricing_decision || {};
+    const recommendation = report.buyer_recommendation || {};
+    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const images = Array.isArray(report.images) ? report.images : [];
+
+    const estimate = Number(decision.customer_facing_estimate_inr) || Number(recommendation.ml_estimate_inr) || 0;
+    const base = Number(decision.base_ml_estimate_inr) || Number(decision.preliminary_base_estimate_inr) || 0;
+    const repairTotal = findings.reduce((sum, finding) => sum + (Number(finding.repair_cost_inr) || 0), 0);
+    const asking = Number(recommendation.asking_price_inr) || 0;
+    const diff = asking - estimate;
+    const pct = estimate > 0 ? (diff / estimate) * 100 : 0;
+    const target = recommendation.negotiation_target_range_inr || [];
+
+    // Identity card (premium visual summary) inserted right after the price hero.
+    const identity = node('section', 'report-card identity-card');
+    identity.setAttribute('aria-labelledby', 'identity-card-title');
+    const idHead = node('div', 'report-card-heading identity-heading');
+    idHead.append(node('span', 'report-index', '★'));
+    const idTitleBlock = node('div');
+    idTitleBlock.append(node('h3', 'identity-card-title', 'Vehicle identity card'));
+    idTitleBlock.append(node('p', '', 'Premium summary · synthetic vehicle'));
+    idHead.append(idTitleBlock);
+    idHead.append(node('span', 'verdict-chip negotiate', 'NEGOTIATE'));
+    identity.append(idHead);
+
+    const idBody = node('div', 'identity-body');
+    const idLine = node('div', 'identity-vehicle-line');
+    idLine.append(node('h4', '', `${vehicle.registration_year || '2021'} ${vehicle.make || 'Maruti Suzuki'} ${vehicle.model || 'Swift'} ${vehicle.variant || 'VXi'}`));
+    idLine.append(node('p', 'identity-reg', 'Registration reference (demo): ' + (assessment.registration_number || 'DEMO-RJ14-SWIFT-VXI-2021')));
+    idBody.append(idLine);
+
+    const chips = [
+      [vehicle.fuel_type || 'Petrol'],
+      [vehicle.transmission || 'Manual'],
+      ['Engine ' + (vehicle.engine_cc || 1197) + ' cc'],
+      [vehicle.max_power_bhp ? vehicle.max_power_bhp + ' bhp' : '88.5 bhp'],
+      [vehicle.mileage_kmpl ? vehicle.mileage_kmpl + ' km/l' : '21.5 km/l'],
+      [vehicle.odometer_km ? Math.round(Number(vehicle.odometer_km)).toLocaleString('en-IN') + ' km' : '42,000 km'],
+      [vehicle.owner_count ? vehicle.owner_count + ' owner' : '1 owner'],
+      [vehicle.colour || 'Pearl White'],
+    ];
+    const chipRow = node('div', 'identity-chips');
+    chips.forEach(([text]) => chipRow.append(node('span', 'identity-chip', text)));
+    idBody.append(chipRow);
+
+    const factGrid = node('div', 'identity-facts');
+    const idFacts = [
+      ['RTO / city', vehicle.rto || 'Jaipur (RJ14)'],
+      ['Registered', vehicle.registration_date || '15 Jun 2021'],
+      ['Insurance valid to', vehicle.insurance_expiry || '14 Jun 2024'],
+      ['PUC valid to', vehicle.puc_valid_until || '30 May 2024'],
+      ['Seller type', vehicle.seller_type || 'Individual'],
+      ['Asking price', money(asking)],
+      ['Condition-adjusted estimate', money(estimate)],
+      ['Recommended range', target.length === 2 ? `${money(target[0])} – ${money(target[1])}` : '—'],
+    ];
+    idFacts.forEach(([label, value]) => {
+      const fact = node('div', 'vehicle-fact');
+      fact.append(node('span', 'fact-label', label), node('span', 'fact-value', String(value)));
+      factGrid.append(fact);
+    });
+    idBody.append(factGrid);
+    identity.append(idBody);
+    document.querySelector('.identity-card')?.remove();
+    const overview = $('report-overview');
+    if (overview) overview.insertAdjacentElement('afterend', identity);
+
+    const shell = sampleExtrasShell();
+    shell.replaceChildren();
+
+    // Photo gallery.
+    const captions = {
+      'demo-front': 'Front exterior · reference photo',
+      'demo-left': 'Left side · reference photo',
+      'demo-right': 'Right side · reference photo',
+      'demo-interior': 'Dashboard / interior · reference photo',
+      'demo-bumper-damage': 'Front bumper area · reference photo',
+      'demo-door-dent': 'Door / body panel · reference photo',
+    };
+    const gallery = node('section', 'report-card gallery-card');
+    const gHead = node('div', 'report-card-heading');
+    gHead.append(node('span', 'report-index', '05'));
+    const gTitle = node('div');
+    gTitle.append(node('h3', '', 'Photo gallery'));
+    gTitle.append(node('p', '', 'Illustrative reference photographs — not the sample vehicle'));
+    gHead.append(gTitle, node('span', 'result-status', '6 reference photos'));
+    gallery.append(gHead);
+    const gridEl = node('div', 'gallery-grid');
+    images.forEach(image => {
+      const cell = node('figure', 'gallery-item');
+      const img = document.createElement('img');
+      img.src = image.src || '';
+      img.alt = captions[image.id] || image.original_filename || 'Vehicle photograph';
+      img.loading = 'lazy';
+      const fig = node('figcaption', '', captions[image.id] || image.original_filename || 'View');
+      cell.append(img, fig);
+      gridEl.append(cell);
+    });
+    gallery.append(gridEl);
+    gallery.append(node('p', 'quiet-copy', 'These are illustrative reference photographs of a similar vehicle, shown for display only. They are not from the demo vehicle and are not actual customer uploads. All damage findings in this report remain synthetic model outputs and were not detected on these photographs.'));
+    shell.append(gallery);
+
+    // Valuation comparison.
+    const compare = node('section', 'report-card compare-card');
+    const cHead = node('div', 'report-card-heading');
+    cHead.append(node('span', 'report-index', '06'));
+    const cTitle = node('div');
+    cTitle.append(node('h3', '', 'Valuation comparison'));
+    cTitle.append(node('p', '', 'Synthetic figures — how the price is built'));
+    cHead.append(cTitle, node('span', 'result-status', 'Synthetic'));
+    compare.append(cHead);
+    const rows = [
+      ['Research model estimate (base)', money(base), ''],
+      ['Repair deduction for identified defects', '−' + money(repairTotal), 'neg'],
+      ['Condition-adjusted resale estimate', money(estimate), 'accent'],
+      ["Seller's asking price", money(asking), 'warn'],
+      ['Difference vs condition-adjusted estimate', '+' + money(Math.round(diff)) + ' (' + pct.toFixed(1) + '%)', 'warn'],
+      ['Recommended target negotiation range', target.length === 2 ? `${money(target[0])} – ${money(target[1])}` : '—', 'hint'],
+    ];
+    const table = node('div', 'compare-rows');
+    rows.forEach(([label, value, tone]) => {
+      const row = node('div', 'compare-row');
+      row.append(node('span', 'compare-label', label), node('strong', 'compare-value ' + tone, value));
+      table.append(row);
+    });
+    compare.append(table);
+    compare.append(node('p', 'quiet-copy', 'Every price above is synthetic demonstration data. No live market API or real listing was queried. Figures are illustrative and not a guaranteed valuation.'));
+    shell.append(compare);
+
+    // Risk indicators.
+    const risk = node('section', 'report-card risk-card');
+    const rHead = node('div', 'report-card-heading');
+    rHead.append(node('span', 'report-index', '07'));
+    const rTitle = node('div');
+    rTitle.append(node('h3', '', 'Risk indicators'));
+    rTitle.append(node('p', '', 'Synthetic risk read from condition, documents and pricing'));
+    rHead.append(rTitle, node('span', 'result-status', 'Medium overall'));
+    risk.append(rHead);
+    const risks = [
+      ['Cosmetic body damage (front bumper dent)', 'moderate', 'One localized dent with paint cracking on the front bumper.'],
+      ['Minor panel defects (door dent, rear scuffs)', 'low', 'Shallow crease and surface scratches; cosmetic only.'],
+      ['Insurance lapsed', 'high', 'Policy shows expiry 14 Jun 2024 — renew before driving or purchase.'],
+      ['Pollution (PUC) certificate expired', 'medium', 'Valid until 30 May 2024; obtain a fresh PUC.'],
+      ['Single owner · 42,000 km', 'low', 'Low documented usage for a 2021 vehicle is favourable.'],
+    ];
+    const riskList = node('ul', 'risk-list');
+    risks.forEach(([title, level, note]) => {
+      const li = node('li', 'risk-item ' + level);
+      li.append(node('span', 'risk-dot', ''), (() => { const t = node('div', 'risk-text'); t.append(node('strong', '', title), node('span', '', note)); return t; })());
+      riskList.append(li);
+    });
+    risk.append(riskList);
+    shell.append(risk);
+
+    // Buy recommendation summary + disclaimers.
+    const summary = node('section', 'report-card summary-card');
+    const sHead = node('div', 'report-card-heading');
+    sHead.append(node('span', 'report-index', '08'));
+    const sTitle = node('div');
+    sTitle.append(node('h3', '', 'Buy recommendation & disclaimers'));
+    sTitle.append(node('p', '', 'Final verdict for this synthetic case study'));
+    sHead.append(sTitle, node('span', 'verdict-chip negotiate', 'NEGOTIATE'));
+    summary.append(sHead);
+    const story = node('div', 'summary-story');
+    story.append(node('p', '', 'This 2021 Swift VXi is in good overall condition for its age: one owner, an honest kilometre count, and only cosmetic bodywork needed. The seller\u2019s asking price, however, sits about ₹1.10 lakh above the condition-adjusted resale estimate, so the right move is to negotiate toward ₹4.90–5.10 lakh after confirming the documents and arranging a pre-purchase mechanical check.'));
+    summary.append(story);
+    const disclaimer = node('div', 'synthetic-disclaimer');
+    disclaimer.append(node('strong', '', 'SYNTHETIC DEMONSTRATION — NOT A REAL VEHICLE INSPECTION'));
+    disclaimer.append(node('p', '', 'The vehicle, registration, photographs, damage findings, model outputs, listings and prices in this report are entirely fictional demo data produced for portfolio display. No live lookup, OCR, damage-inference, market or valuation API was queried. These results are not evidence about any real vehicle and are not a substitute for an independent inspection.'));
+    summary.append(disclaimer);
+    shell.append(summary);
+  }
+
+  function realExtrasShell() {
+    let shell = $('real-extras');
+    if (!shell) {
+      shell = node('div', 'real-extras');
+      const footnote = document.querySelector('.report-footnote');
+      if (footnote) footnote.parentNode.insertBefore(shell, footnote);
+      else document.querySelector('#report-shell').append(shell);
+    }
+    return shell;
+  }
+
+  function renderRealIdentityCard(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const assessment = report.assessment || {};
+    const lookup = report.vehicle_details_lookup || {};
+    const submitted = assessment.vehicle_details || {};
+    const recommendation = report.buyer_recommendation || {};
+    const details = lookup.status === 'available' ? (lookup.details || {}) : {};
+
+    const hasVerifiedMakeModel = details.make || details.model || details.registration_number;
+    const hasSubmittedMakeModel = submitted.make || submitted.model || submitted.variant;
+    if (!hasVerifiedMakeModel && !hasSubmittedMakeModel) return null;
+
+    const lookupUnavailable = ['unavailable', 'failed'].includes(lookup.status) || lookup.error_code;
+    const em = v => v !== null && v !== undefined && String(v).trim() !== '' ? v : null;
+    const pick = (verifyKey, submitKeys) => em(details[verifyKey])
+      || (submitKeys || []).map(k => em(submitted[k])).find(Boolean) || null;
+
+    const make = pick('make', ['make']) || pick(null, ['brand']);
+    const model = pick('model', ['model']);
+    const variant = pick('variant', ['variant']);
+    const year = pick('manufacturing_year', ['registration_year', 'year']);
+    const fuel = pick('fuel_type', ['fuel_type', 'fuel']);
+    const reg = assessment.registration_number || details.registration_number;
+    const ask = Number(recommendation.asking_price_inr) || Number(assessment.asking_price_inr) || 0;
+
+    const identity = node('section', 'report-card identity-card');
+    identity.setAttribute('aria-labelledby', 'identity-card-title');
+    const idHead = node('div', 'report-card-heading identity-heading');
+    idHead.append(node('span', 'report-index', '★'));
+    const idTitleBlock = node('div');
+    idTitleBlock.append(node('h3', 'identity-card-title', 'Vehicle identity card'));
+    idTitleBlock.append(node('p', '', lookupUnavailable ? 'Provider unavailable · details shown are user-supplied' : 'Verified and supplied vehicle details'));
+    idHead.append(idTitleBlock);
+    const statusKey = String(recommendation.status || 'insufficient_evidence').toLowerCase();
+    idHead.append(node('span', 'verdict-chip ' + statusKey, String(recommendation.status || 'insufficient_evidence').replace(/_/g, ' ')));
+    identity.append(idHead);
+
+    const idBody = node('div', 'identity-body');
+    const idLine = node('div', 'identity-vehicle-line');
+    const titleLine = [year, make, model, variant].filter(Boolean).join(' ');
+    idLine.append(node('h4', '', titleLine || 'Vehicle details'));
+    if (reg) idLine.append(node('p', 'identity-reg', 'Registration: ' + reg));
+    idBody.append(idLine);
+
+    const chips = [
+      [fuel],
+      [pick('transmission', ['transmission'])],
+      [details.engine_cc ? 'Engine ' + details.engine_cc + ' cc' : (submitted.engine_cc ? 'Engine ' + submitted.engine_cc + ' cc' : null)],
+      [details.max_power_bhp ? details.max_power_bhp + ' bhp' : (submitted.max_power_bhp ? submitted.max_power_bhp + ' bhp' : null)],
+      [details.mileage_kmpl ? details.mileage_kmpl + ' km/l' : (submitted.mileage_kmpl ? submitted.mileage_kmpl + ' km/l' : null)],
+      [submitted.odometer_km != null ? Math.round(Number(submitted.odometer_km)).toLocaleString('en-IN') + ' km' : null],
+      [details.owner_count != null ? details.owner_count + ' owner' : (submitted.owner_count != null ? submitted.owner_count + ' owner' : null)],
+      [details.colour || submitted.colour],
+    ].filter(([v]) => v);
+    if (chips.length) {
+      const chipRow = node('div', 'identity-chips');
+      chips.forEach(([text]) => chipRow.append(node('span', 'identity-chip', text)));
+      idBody.append(chipRow);
+    }
+
+    const factGrid = node('div', 'identity-facts');
+    const provenance = { ...(report.vehicle_details_provenance || {}), ...(lookup.field_provenance || {}) };
+    const srcLabel = value => value === 'vehicle_api' ? 'Verified' : value === 'user_input' ? 'Supplied' : 'API-reported';
+    const addFact = (label, value, source) => {
+      if (value === null || value === undefined || String(value).trim() === '') return;
+      const fact = node('div', 'vehicle-fact');
+      fact.append(node('span', 'fact-label', label), node('span', 'fact-value', String(value)));
+      if (source) fact.append(node('span', 'spec-source', '(' + srcLabel(source) + ')'));
+      factGrid.append(fact);
+    };
+    addFact('Registration number', reg, 'user_input');
+    addFact('Brand', make, provenance.make);
+    addFact('Model', model, provenance.model);
+    addFact('Variant', variant, provenance.variant);
+    addFact('Year', year, provenance.registration_year);
+    addFact('Fuel type', fuel, provenance.fuel_type);
+    addFact('Engine · cc', details.engine_cc || submitted.engine_cc, provenance.engine_cc);
+    addFact('Max power · bhp', details.max_power_bhp || submitted.max_power_bhp, provenance.max_power_bhp);
+    addFact('Transmission', details.transmission || submitted.transmission, provenance.transmission);
+    addFact('Mileage · km/l', details.mileage_kmpl || submitted.mileage_kmpl, provenance.mileage_kmpl);
+    addFact('Odometer', submitted.odometer_km != null ? Math.round(Number(submitted.odometer_km)).toLocaleString('en-IN') + ' km' : null, provenance.odometer_km);
+    addFact('Owner count', details.owner_count != null ? details.owner_count : submitted.owner_count, provenance.owner_count);
+    addFact('RTO / city', details.rto || submitted.rto, provenance.rto);
+    addFact('Colour', details.colour || submitted.colour, provenance.colour);
+    addFact('Seller type', submitted.seller_type, 'user_input');
+    addFact('Asking price', ask ? money(ask) : null, 'user_input');
+    if (lookupUnavailable) {
+      factGrid.append(node('p', 'quiet-copy', 'Vehicle details lookup is unavailable (provider quota or service), Shown details are user-supplied and not independently verified.'));
+    }
+    idBody.append(factGrid);
+    identity.append(idBody);
+    return identity;
+  }
+
+  function renderRealPhotoGallery(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const imageRecords = Array.isArray(report.images) ? report.images : [];
+    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    if (!imageRecords.length || !findings.length) return null;
+    const findingImageIds = new Set(findings.map(f => f.image_id).filter(Boolean));
+    const galleryImages = imageRecords.filter(img => findingImageIds.has(img.id));
+    if (!galleryImages.length) return null;
+
+    const gallery = node('section', 'report-card gallery-card');
+    const gHead = node('div', 'report-card-heading');
+    gHead.append(node('span', 'report-index', '05'));
+    const gTitle = node('div');
+    gTitle.append(node('h3', '', 'Photo gallery'));
+    gTitle.append(node('p', '', 'Original uploaded photographs associated with damage findings'));
+    gHead.append(gTitle, node('span', 'result-status', galleryImages.length + ' damage photo' + (galleryImages.length === 1 ? '' : 's')));
+    gallery.append(gHead);
+    const gridEl = node('div', 'gallery-grid');
+    galleryImages.forEach(image => {
+      const cell = node('figure', 'gallery-item');
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      const photoIndex = imageIds.indexOf(image.id);
+      const preview = photoIndex >= 0 ? previewUrls[photoIndex] : null;
+      const metaSrc = image.src || image.preview_url || null;
+      if (preview) img.src = preview;
+      else if (metaSrc) img.src = metaSrc;
+      else { img.dataset.imageId = image.id; img.classList.add('condition-photo'); }
+      const findingsForImage = findings.filter(f => f.image_id === image.id);
+      const cap = findingsForImage.map(f => String(f.damage_type || 'Damage').replace(/_/g, ' ')).join(' · ')
+        || image.original_filename || 'Damage photograph';
+      img.alt = cap;
+      cell.append(img, node('figcaption', '', cap));
+      gridEl.append(cell);
+    });
+    gallery.append(gridEl);
+    return gallery;
+  }
+
+  function renderRealValuationComparison(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const decision = report.pricing_decision || {};
+    const recommendation = report.buyer_recommendation || {};
+    const assessment = report.assessment || {};
+    const eligible = decision.pricing_eligible === true;
+    const base = decision.base_ml_estimate_inr != null ? decision.base_ml_estimate_inr : decision.preliminary_base_estimate_inr;
+    const adjusted = decision.customer_facing_estimate_inr;
+    const repairDeduction = decision.repair_deduction_inr;
+    const ask = recommendation.asking_price_inr != null ? recommendation.asking_price_inr : assessment.asking_price_inr;
+    const diff = recommendation.absolute_difference_inr;
+    const pct = recommendation.difference_percent_of_ml_estimate;
+    const target = recommendation.negotiation_target_range_inr;
+
+    const compare = node('section', 'report-card compare-card');
+    const cHead = node('div', 'report-card-heading');
+    cHead.append(node('span', 'report-index', '06'));
+    const cTitle = node('div');
+    cTitle.append(node('h3', '', 'Valuation comparison'));
+    cTitle.append(node('p', '', 'How the price is built from available evidence'));
+    cHead.append(cTitle, node('span', 'result-status', eligible ? 'Estimate available' : 'Valuation withheld'));
+    compare.append(cHead);
+
+    const rows = node('div', 'compare-rows');
+    const row = (label, value, tone) => {
+      const r = node('div', 'compare-row');
+      r.append(node('span', 'compare-label', label), node('strong', 'compare-value ' + (tone || ''), value));
+      rows.append(r);
+    };
+
+    if (!eligible) {
+      row('Condition-adjusted resale estimate', 'Withheld', 'warn');
+      compare.append(rows);
+      compare.append(node('p', 'quiet-copy', decision.withholding_message || 'A reliable condition-adjusted resale estimate is not available for this vehicle.'));
+      return compare;
+    }
+
+    const n = v => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
+    const baseN = n(base), adjustedN = n(adjusted), repairN = n(repairDeduction), askN = n(ask), diffN = n(diff);
+    if (baseN !== null) row('Research model estimate (base)', money(baseN), '');
+    if (repairN !== null) row('Repair deduction for identified defects', '−' + money(repairN), 'neg');
+    if (adjustedN !== null) row('Condition-adjusted resale estimate', money(adjustedN), 'accent');
+    if (askN !== null) row("Seller's asking price", money(askN), 'warn');
+    if (diffN !== null) row('Difference vs condition-adjusted estimate', '+' + money(diffN) + (pct != null && Number.isFinite(Number(pct)) ? ' (' + Number(pct).toFixed(1) + '%)' : ''), 'warn');
+    if (Array.isArray(target) && target.length === 2) row('Recommended target negotiation range', money(Number(target[0])) + ' – ' + money(Number(target[1])), 'hint');
+    if (!rows.childElementCount) row('Valuation comparison', 'Not available');
+    compare.append(rows);
+    compare.append(node('p', 'quiet-copy', 'Figures come from the assessment evidence. Unsupported fields are omitted rather than estimated.'));
+    return compare;
+  }
+
+  function renderRealRiskIndicators(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const recommendation = report.buyer_recommendation || {};
+    const assessment = report.assessment || {};
+    const vehicle = assessment.vehicle_details || {};
+    const lookup = report.vehicle_details_lookup || {};
+    const risks = [];
+
+    findings.forEach(f => {
+      const type = String(f.damage_type || 'Visible finding').replace(/_/g, ' ');
+      const severity = String(f.severity || 'medium').replace(/_/g, ' ');
+      const conf = Number(f.confidence);
+      const confText = Number.isFinite(conf) ? ' (' + (conf * 100).toFixed(0) + '% confidence)' : '';
+      risks.push({
+        title: type + (f.component ? ' · ' + String(f.component).replace(/_/g, ' ') : '') , confText,
+        level: severity,
+        note: f.description || 'Model-generated finding on an uploaded photo.',
+        next: 'Have this area inspected in person before purchase.',
+      });
+    });
+
+    const repairFound = findings.some(f => f.repair_cost_inr != null);
+    if (findings.length && !repairFound) {
+      risks.push({ title: 'Repair cost estimate unavailable', level: 'low', note: 'The estimator did not return costs for these findings.', next: 'Obtain a repair quote from a workshop.' });
+    }
+
+    [['Insurance', vehicle.insurance_expiry], ['PUC', vehicle.puc_valid_until]].forEach(([what, date]) => {
+      if (!date) return;
+      risks.push({ title: what + ' expiry recorded', level: 'medium', note: 'Shown valid to ' + date + '; verify current validity before purchase.', next: 'Confirm ' + what.toLowerCase() + ' is active.' });
+    });
+
+    if (vehicle.odometer_km != null) {
+      const km = Math.round(Number(vehicle.odometer_km)).toLocaleString('en-IN');
+      risks.push({ title: 'Odometer ' + km + ' km', level: 'low', note: 'Mileage as used for this assessment.', next: 'Cross-check against service records.' });
+    }
+    if (vehicle.owner_count != null) {
+      risks.push({ title: 'Owner count ' + vehicle.owner_count, level: 'low', note: 'Ownership as reported.', next: 'Confirm ownership chain.' });
+    }
+    if (['unavailable', 'failed'].includes(lookup.status) || lookup.error_code) {
+      risks.push({ title: 'Vehicle identity lookup unavailable', level: 'low', note: lookup.error_code === 'provider_quota_exceeded' ? 'Provider daily quota exceeded; registration details not retrieved.' : 'Registration details could not be verified.', next: 'Check documents manually.' });
+    }
+
+    const damageStatus = report.stages?.damage_detection?.status;
+    if (damageStatus === 'completed_no_findings') {
+      risks.unshift({ title: 'No damage detected', level: 'low', note: 'No damage was detected in the supplied photos.', next: 'Still arrange an in-person inspection.' });
+    } else if (damageStatus === 'failed' || damageStatus === 'unavailable') {
+      risks.unshift({ title: 'Damage inspection incomplete', level: 'medium', note: 'The damage model could not produce a result for the photos.', next: 'Re-run inspection or inspect in person.' });
+    }
+
+    if (!risks.length) return null;
+    const risk = node('section', 'report-card risk-card');
+    const rHead = node('div', 'report-card-heading');
+    rHead.append(node('span', 'report-index', '07'));
+    const rTitle = node('div');
+    rTitle.append(node('h3', '', 'Risk indicators'));
+    rTitle.append(node('p', '', 'Risks from available assessment evidence'));
+    rHead.append(rTitle, node('span', 'result-status', recommendation.risk_level ? String(recommendation.risk_level).replace(/_/g, ' ') + ' overall' : 'Review'));
+    risk.append(rHead);
+    const riskList = node('ul', 'risk-list');
+    risks.forEach(r => {
+      const li = node('li', 'risk-item ' + (['low', 'medium', 'high'].includes(r.level) ? r.level : 'medium'));
+      li.append(node('span', 'risk-dot', ''));
+      const t = node('div', 'risk-text');
+      t.append(node('strong', '', r.title), node('span', '', r.note));
+      if (r.next) t.append(node('span', '', r.next));
+      li.append(t);
+      riskList.append(li);
+    });
+    risk.append(riskList);
+    return risk;
+  }
+
+  function renderRealBuySummary(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const recommendation = report.buyer_recommendation || {};
+    const status = recommendation.status || 'insufficient_evidence';
+    const statusKey = String(status).toLowerCase();
+    const statusMap = recommendationStatusLabel(status);
+    const statusLabel = statusMap ? statusMap.label : String(status).replace(/_/g, ' ').toUpperCase();
+
+    const summary = node('section', 'report-card summary-card');
+    const sHead = node('div', 'report-card-heading');
+    sHead.append(node('span', 'report-index', '08'));
+    const sTitle = node('div');
+    sTitle.append(node('h3', '', 'Buy recommendation & disclaimers'));
+    sTitle.append(node('p', '', 'Final verdict based on available evidence'));
+    sHead.append(sTitle, node('span', 'verdict-chip ' + statusKey, statusLabel));
+    summary.append(sHead);
+    const story = node('div', 'summary-story');
+    story.append(node('p', '', recommendation.explanation || 'Not enough evidence is available to make a confident recommendation.'));
+    summary.append(story);
+    if (Array.isArray(recommendation.next_steps) && recommendation.next_steps.length) {
+      const list = node('ul', '');
+      recommendation.next_steps.forEach(step => list.append(node('li', '', step)));
+      summary.append(list);
+    }
+    const disclaimer = node('div', 'synthetic-disclaimer');
+    disclaimer.append(node('strong', '', 'INSPECTION LIMITATIONS & DISCLAIMERS'));
+    const lines = [
+      'This report is based on automated analysis of the uploaded photos and supplied information. It is not a professional mechanical inspection.',
+      'Damage findings are model outputs, not confirmed physical damage.',
+      'Vehicle identity and pricing data come from the providers and inputs described above; provider-reported fields are not independently verified.',
+    ];
+    if (Array.isArray(recommendation.limitations) && recommendation.limitations.length) {
+      recommendation.limitations.forEach(l => lines.push(String(l)));
+    }
+    lines.forEach(line => disclaimer.append(node('p', '', line)));
+    summary.append(disclaimer);
+    return summary;
+  }
+
+  function renderRealAssessmentSummary(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const recommendation = report.buyer_recommendation || {};
+    const decision = report.pricing_decision || {};
+    const lookup = report.vehicle_details_lookup || {};
+    const repairFound = findings.some(f => f.repair_cost_inr != null);
+    const lookupUnavailable = ['unavailable', 'failed'].includes(lookup.status) || lookup.error_code;
+    const valuationWithheld = decision.pricing_eligible !== true;
+
+    const summary = node('section', 'report-card summary-card');
+    const sHead = node('div', 'report-card-heading');
+    sHead.append(node('span', 'report-index', '★'));
+    const sTitle = node('div');
+    sTitle.append(node('h3', '', 'Assessment summary'));
+    sTitle.append(node('p', '', 'What the available evidence shows so far'));
+    sHead.append(sTitle);
+    summary.append(sHead);
+
+    const story = node('div', 'summary-story');
+
+    if (findings.length) {
+      const list = node('ul', '');
+      findings.forEach(f => {
+        const type = String(f.damage_type || 'Visible finding').replace(/_/g, ' ');
+        const conf = Number(f.confidence);
+        const confText = Number.isFinite(conf) ? ' (' + (conf * 100).toFixed(1) + '% confidence)' : '';
+        const loc = f.component ? ' · ' + String(f.component).replace(/_/g, ' ') : '';
+        list.append(node('li', '', type + loc + confText));
+      });
+      story.append(node('p', '', 'The damage model returned the following findings from the uploaded photos:'));
+      story.append(list);
+      if (!repairFound) {
+        story.append(node('p', '', 'Repair costs are not available for these findings, so a total repair estimate cannot be given.'));
+      }
+    }
+
+    if (lookupUnavailable) {
+      story.append(node('p', '', 'Vehicle identity could not be verified: the registration lookup was unavailable (provider quota or service). Registration details shown are user-supplied and not independently verified.'));
+    }
+    if (valuationWithheld) {
+      const msg = decision.withholding_message || 'A condition-adjusted resale estimate has been withheld until repair-cost evidence or a professional inspection is available.';
+      story.append(node('p', '', msg));
+    }
+
+    story.append(node('p', '', 'What this means for a buyer: the model findings are evidence that specific areas should be inspected in person, but they do not establish the vehicle is mechanically sound, unsafe, accident-free, or worth any particular amount. A purchase decision should wait for an in-person inspection and a repair estimate.'));
+    story.append(node('p', 'quiet-copy', 'This summary is compiled from the structured findings and provider states above. It is not an AI-generated narrative.'));
+    summary.append(story);
+    return summary;
+  }
+
+  function renderRealPremium(workflow) {
+    const identity = renderRealIdentityCard(workflow);
+    const summary = renderRealAssessmentSummary(workflow);
+    const overview = $('report-overview');
+    if (identity) {
+      document.querySelector('.identity-card')?.remove();
+      if (overview) overview.insertAdjacentElement('afterend', identity);
+    }
+    const anchor = identity || overview;
+    if (anchor && summary) {
+      document.querySelector('#report-shell .summary-card.real-summary')?.remove();
+      summary.classList.add('real-summary');
+      anchor.insertAdjacentElement('afterend', summary);
+    }
+    const shell = realExtrasShell();
+    shell.replaceChildren();
+    [renderRealPhotoGallery, renderRealValuationComparison, renderRealRiskIndicators, renderRealBuySummary].forEach(renderFn => {
+      const section = renderFn(workflow);
+      if (section) shell.append(section);
+    });
   }
 
   function loadSampleReport() {
@@ -1155,6 +1978,7 @@
     workflowAssessmentId = 'illustrative-sample';
     latestWorkflow = workflowFromReport(illustrativeSampleReport());
     renderMarket(latestWorkflow);
+    renderSamplePremium(latestWorkflow);
     $('report-load-note').hidden = true;
     $('report-shell').focus({ preventScroll: true });
   }
@@ -1164,6 +1988,7 @@
     if (path === '/' || path === '/dashboard' || path === '/dashboard/') return { page: 'landing' };
     if (path === '/inspect') return { page: 'inspect' };
     if (path === '/how-it-works') return { page: 'how' };
+    if (path === '/lookup' || path === '/lookup/') return { page: 'lookup' };
     const inspection = path.match(/^\/inspection\/([^/]+)\/?$/);
     if (inspection) return { page: 'inspection', id: decodeURIComponent(inspection[1]) };
     if (path === '/sample-report' || path === '/sample-report/') return { page: 'report', id: 'sample', sample: true };
@@ -1188,6 +2013,7 @@
       imageIds = (savedReport.report_data?.images || []).map(image => image.id);
       pricingVehicle = null;
       renderMarket(latestWorkflow);
+      renderRealPremium(latestWorkflow);
       await loadPersistedEvidence(id);
       $('report-load-note').hidden = true;
       $('report-shell').focus({ preventScroll: true });
@@ -1195,6 +2021,7 @@
     }
     if (latestWorkflow && workflowAssessmentId === id) {
       renderMarket(latestWorkflow);
+      renderRealPremium(latestWorkflow);
       $('report-load-note').textContent = 'A saved report is not available. These results are from the current review session only.';
       $('report-load-note').hidden = false;
       return;
@@ -1339,6 +2166,242 @@
         );
       }
     }
+  }
+
+  // ---- Vehicle Lookup (standalone tool) ----
+  const lookupForm = $('lookup-form');
+  const lookupInput = $('lookup-registration');
+  const lookupButton = $('lookup-button');
+  const lookupMessage = $('lookup-message');
+  const lookupResults = $('lookup-results');
+  let lookupInProgress = false;
+
+  function setLookupMessage(message) {
+    setMessage(lookupMessage, message);
+  }
+
+  async function fetchVehicleLookup(registrationNumber) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 45_000);
+    try {
+      const response = await fetch(`${LOOKUP_API}/${encodeURIComponent(registrationNumber)}`, {
+        signal: controller.signal,
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* non-JSON body, handled below */ }
+      if (!response.ok) {
+        if (response.status === 422) throw requestError('This registration number is not in a supported format.', 422);
+        if (response.status === 401) throw requestError('This demo is not available with the current server configuration.', 401);
+        if (response.status === 429) throw requestError('Please wait a moment before trying again.', 429);
+        throw requestError('The lookup service could not be reached. Please try again.', response.status);
+      }
+      return data;
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        throw requestError('This lookup took too long. Please try again.', 504);
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  function lookupSectionStatus(status) {
+    if (status === 'available') return ['Available', ''];
+    if (status === 'partial') return ['Partial', 'warn'];
+    if (status === 'not_found') return ['Not found', 'muted'];
+    if (status === 'failed') return ['Failed', 'warn'];
+    return ['Unavailable', 'muted'];
+  }
+
+  function lookupStatusMeta(status) {
+    if (status === 'available') return ['Verified', ''];
+    if (status === 'partial') return ['Partial results', 'warn'];
+    if (status === 'failed') return ['Could not complete', 'warn'];
+    if (status === 'not_found') return ['Not found', 'muted'];
+    return ['Unavailable', 'muted'];
+  }
+
+  function lookupProviderError(errorCode, fallback) {
+    switch (errorCode) {
+      case 'provider_quota_exceeded': return `${fallback} Provider quota exceeded.`;
+      case 'provider_rejected': return `${fallback} Provider rejected the request.`;
+      case 'provider_unavailable': return `${fallback} Provider is currently unavailable.`;
+      case 'not_configured': return `${fallback} Not configured.`;
+      case 'invalid_response': return `${fallback} Provider returned an invalid response.`;
+      case 'provider_error': return `${fallback} Provider error.`;
+      default: return fallback;
+    }
+  }
+
+  function lookupAmount(raw) {
+    if (raw === null || raw === undefined || raw === '') return 'Not returned';
+    const amount = Number(raw);
+    if (!Number.isFinite(amount)) return 'Not returned';
+    return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(amount);
+  }
+
+  function appendLookupFact(container, label, value) {
+    const hasValue = value !== null && value !== undefined && String(value).trim() !== '';
+    if (!hasValue) return;
+    const row = node('div', 'vehicle-fact');
+    row.append(node('span', 'fact-label', label), node('span', 'fact-value', String(value)));
+    container.append(row);
+  }
+
+  function lookupCard(title, index, badge) {
+    const card = node('section', 'report-card lookup-card');
+    const heading = node('div', 'report-card-heading');
+    heading.append(node('span', 'report-index', index));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', title));
+    heading.append(titleBlock);
+    if (badge) heading.append(badge);
+    card.append(heading);
+    return card;
+  }
+
+  function lookupBadge(status) {
+    const [label, tone] = lookupSectionStatus(status);
+    const badge = node('span', 'result-status', label);
+    if (tone) badge.dataset.tone = tone;
+    return badge;
+  }
+
+  function renderLookupVehicle(specs, registrationNumber, dates = {}) {
+    const card = lookupCard('Vehicle Details', '01');
+    const facts = node('div', 'vehicle-facts');
+    appendLookupFact(facts, 'Registration number', registrationNumber || specs.registration_number);
+    const fields = [
+      ['rto', 'Registration RTO'],
+      ['make', 'Brand'],
+      ['model', 'Model'],
+      ['variant', 'Variant'],
+      ['fuel_type', 'Fuel type'],
+      ['vehicle_class', 'Vehicle class'],
+      ['transmission', 'Transmission'],
+      ['engine_cc', 'Engine capacity · cc'],
+      ['seats', 'Seats'],
+      ['max_power_bhp', 'Maximum power · bhp'],
+      ['mileage_kmpl', 'Mileage · km/l'],
+      ['owner_count', 'Owner count'],
+    ];
+    fields.forEach(([key, label]) => appendLookupFact(facts, label, specs[key]));
+    appendLookupFact(facts, 'Registration date', dates.registration_date);
+    appendLookupFact(facts, 'Fitness date', dates.fitness_date);
+    appendLookupFact(facts, 'PUC date', dates.puc_date);
+    appendLookupFact(facts, 'Insurance expiry', dates.insurance_expiry);
+    card.append(facts);
+    return card;
+  }
+
+  function renderLookupFastag(fastag, demo = false) {
+    const status = demo ? 'available' : (fastag.status || 'unavailable');
+    const card = lookupCard('FASTag Details', '02', lookupBadge(status));
+    const body = node('div', 'card-content');
+    if (status === 'available') {
+      const facts = node('div', 'vehicle-facts');
+      appendLookupFact(facts, 'Status', demo ? 'Available (Demo)' : 'Verified');
+      appendLookupFact(facts, 'Issuing bank', fastag.issuing_bank);
+      appendLookupFact(facts, 'Issue date', fastag.issue_date);
+      appendLookupFact(facts, 'Vehicle class', fastag.vehicle_class);
+      body.append(facts);
+    } else {
+      body.append(node('p', 'quiet-copy', 'Unable to verify'));
+    }
+    card.append(body);
+    return card;
+  }
+
+  function renderLookupChallan(challan, demo = false) {
+    const status = demo ? 'available' : (challan.status || 'unavailable');
+    const card = lookupCard('Challan Details', '03', lookupBadge(status));
+    const body = node('div', 'card-content');
+    if (status === 'available') {
+      if (demo || challan.records === 0) {
+        body.append(node('p', 'quiet-copy', demo ? 'No challans found (Demo)' : 'No challans found'));
+      } else {
+        const facts = node('div', 'vehicle-facts');
+        appendLookupFact(facts, 'Total challan records', challan.records);
+        appendLookupFact(facts, 'Total amount', lookupAmount(challan.total_amount_inr));
+        appendLookupFact(facts, 'Pending amount', lookupAmount(challan.pending_amount_inr));
+        appendLookupFact(facts, 'Unpaid challan count', challan.unpaid_count);
+        body.append(facts);
+      }
+    } else {
+      body.append(node('p', 'quiet-copy', 'Unable to verify'));
+    }
+    card.append(body);
+    return card;
+  }
+
+  function renderLookupResults(data, demo = false) {
+    lookupResults.replaceChildren();
+    if (!data || typeof data !== 'object') {
+      lookupResults.append(node('p', 'quiet-copy', 'No vehicle information was returned.'));
+      return;
+    }
+    if (demo) lookupResults.append(renderDemoBanner());
+    const overall = data.status || 'unavailable';
+    const [overallLabel, overallTone] = lookupStatusMeta(overall);
+    const statusBar = node('div', 'lookup-statusline');
+    const badge = node('span', 'result-status', overallLabel);
+    if (overallTone) badge.dataset.tone = overallTone;
+    statusBar.append(badge);
+    if (data.registration_number) {
+      statusBar.append(node('span', 'lookup-reg', `Registration: ${data.registration_number}`));
+    }
+    lookupResults.append(statusBar);
+
+    const stack = node('div', 'lookup-grid');
+    const specs = data.vehicle_specs || {};
+    const dates = data.dates || {};
+    stack.append(renderLookupVehicle(specs, data.registration_number, dates));
+    stack.append(renderLookupFastag(data.fastag || {}, demo));
+    stack.append(renderLookupChallan(data.challan || {}, demo));
+    lookupResults.append(stack);
+  }
+
+  function renderDemoBanner() {
+    const banner = node('div', 'lookup-demo-banner');
+    banner.append(node('strong', '', 'DEMO DATA — NOT LIVE VERIFIED'));
+    return banner;
+  }
+
+  lookupForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (lookupInProgress) return;
+    const registrationNumber = normalizeRegistration(lookupInput.value);
+    lookupInput.value = registrationNumber;
+    setLookupMessage('');
+    if (!isSupportedRegistration(registrationNumber)) {
+      setLookupMessage('Enter a valid Indian registration number, such as RJ14AB1234.');
+      lookupInput.focus();
+      return;
+    }
+    lookupInProgress = true;
+    lookupButton.disabled = true;
+    lookupButton.querySelector('span:first-child').textContent = 'Searching…';
+    lookupResults.replaceChildren();
+    lookupResults.append(node('p', 'quiet-copy lookup-loading', 'Looking up vehicle details…'));
+    try {
+      const data = await fetchVehicleLookup(registrationNumber);
+      renderLookupResults(data);
+    } catch (error) {
+      setLookupMessage(error instanceof Error ? error.message : 'We could not complete the lookup.');
+    } finally {
+      lookupInProgress = false;
+      lookupButton.disabled = false;
+      lookupButton.querySelector('span:first-child').textContent = 'Search vehicle';
+    }
+  });
+
+  const lookupDemoButton = $('lookup-demo');
+  if (lookupDemoButton) {
+    lookupDemoButton.addEventListener('click', () => {
+      setLookupMessage('');
+      renderLookupResults(LOOKUP_DEMO, true);
+    });
   }
 
   const registrationDialog = $('registration-dialog');

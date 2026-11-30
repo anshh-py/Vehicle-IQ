@@ -34,10 +34,15 @@ account or per-assessment authorization system.
 
 ## Sample report and limitations
 
-The sample uses synthetic Maruti Swift inputs and an illustrative research-model
-estimate from those inputs. It contains no OCR or damage-inference result, no
-customer record, and no market comparables. Its banner identifies it as
-demonstration content; it is not evidence about a real vehicle.
+The sample is a fully-populated synthetic case study: a fictional 2021 Maruti
+Suzuki Swift VXi (Jaipur, RJ14) with consistent registration, specifications,
+owner, odometer and dates; eight synthetic photographs of the same car;
+illustrative damage findings with repair costs; an internally-consistent
+research-model and condition-adjusted valuation; synthetic market comparables;
+an AI buying recommendation; and a clear synthetic disclaimer. Everything is
+static demo data — there is no customer record, and no live lookup, OCR,
+damage-inference, market or valuation API is queried. Its banner identifies it
+as demonstration content; it is not evidence about a real vehicle.
 
 The assessment workflow returns one synchronous JSON response. It does not
 stream actual stage events, percentages, or narrative report text. The live

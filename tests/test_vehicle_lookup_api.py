@@ -15,7 +15,7 @@ from app.db.session import get_db
 from app.main import app
 from app.schemas.vehicle_lookup import VehicleRegistrationDetails
 from app.vehicle_lookup.provider import get_vehicle_registration_provider
-from app.vehicle_lookup.provider import VehicleDetailsHTTPProvider
+from app.vehicle_lookup.provider import GBSystemsHTTPProvider
 from app.vehicle_lookup.vehicle_services import ChallanHTTPProvider, FastagHTTPProvider
 from app.vehicle_lookup.vehicle_services import get_challan_provider, get_fastag_provider
 
@@ -314,22 +314,24 @@ def test_lookup_rejects_ocr_row_linked_to_another_assessments_image(lookup_api):
 
 def test_candidate_http_provider_integrates_with_lookup_and_report(lookup_api):
     client, _engine, assessment_id, ocr_id = lookup_api
-    provider = VehicleDetailsHTTPProvider(
-        "https://vehiclex.profilework239.workers.dev/",
+    provider = GBSystemsHTTPProvider(
+        "https://admin.gbssystems.com/api/vehicle.php",
         transport=httpx.MockTransport(
-            lambda _request: httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "vehicle": {
+            lambda request: (
+                request.url.params["rc"] == "RJ45CA1879"
+                and httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
                             "make": "Maruti Suzuki",
                             "model": "Swift",
-                            "fuel": "Petrol",
+                            "fuel_type": "Petrol",
                             "rto": "Jaipur",
                             "owner_name": "Must not persist",
-                        }
-                    }
-                },
+                        },
+                    },
+                )
             )
         ),
     )

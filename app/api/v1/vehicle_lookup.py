@@ -52,6 +52,15 @@ def _registration_from_ocr(text: str | None) -> str:
     return normalized
 
 
+def _unavailable_detail(provider) -> str:
+    """Human-readable message listing per-provider failure reasons (non-secret)."""
+    failures = getattr(provider, "failures", None)
+    if not isinstance(failures, list) or not failures:
+        return "Vehicle registration provider is unavailable."
+    reasons = ", ".join(f"{f.get('provider')}:{f.get('reason')}" for f in failures if isinstance(f, dict))
+    return "Vehicle registration lookup failed across all configured providers (" + reasons + ")."
+
+
 def normalize_manual_registration(text: str | None) -> str:
     if not isinstance(text, str) or not text:
         raise HTTPException(status_code=422, detail="Manual registration number is invalid.")
@@ -153,7 +162,7 @@ def lookup_registration_from_manual(
     except VehicleLookupAuthenticationError:
         raise HTTPException(status_code=503, detail="Vehicle registration provider authentication failed.") from None
     except VehicleLookupUnavailable:
-        raise HTTPException(status_code=503, detail="Vehicle registration provider is unavailable.") from None
+        raise HTTPException(status_code=503, detail=_unavailable_detail(provider)) from None
     except VehicleLookupRejected:
         raise HTTPException(status_code=422, detail="Vehicle registration provider rejected the lookup.") from None
     except VehicleLookupInvalidResponse:
@@ -236,7 +245,7 @@ def lookup_registration_from_ocr(
     except VehicleLookupAuthenticationError:
         raise HTTPException(status_code=503, detail="Vehicle registration provider authentication failed.") from None
     except VehicleLookupUnavailable:
-        raise HTTPException(status_code=503, detail="Vehicle registration provider is unavailable.") from None
+        raise HTTPException(status_code=503, detail=_unavailable_detail(provider)) from None
     except VehicleLookupRejected:
         raise HTTPException(status_code=422, detail="Vehicle registration provider rejected the lookup.") from None
     except VehicleLookupInvalidResponse:

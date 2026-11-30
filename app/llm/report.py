@@ -31,7 +31,7 @@ def build_llm_prompt(report_data: dict[str, Any]) -> tuple[str, str]:
     )
     for field in ("make", "model", "variant", "fuel_type", "registration_date", "manufacturing_year", "rto", "vehicle_class", "fitness_expiry", "puc_expiry", "insurance_expiry", "engine_cc", "seats", "max_power_bhp", "transmission", "mileage_kmpl", "owner_count"):
         if field in vehicle_fields and vehicle_fields.get(field) not in (None, ""):
-            provenance[field] = "vehicle_api (VehicleX registration lookup; API-reported, not independently verified)"
+            provenance[field] = "vehicle_api (GB Systems registration lookup; API-reported, not independently verified)"
     buyer_recommendation = _safe(report_data.get("buyer_recommendation") or {})
     market = report_data.get("market_valuation")
     if isinstance(market, dict):
@@ -98,7 +98,7 @@ def build_llm_prompt(report_data: dict[str, Any]) -> tuple[str, str]:
         "Do not invent vehicle specifications, damage findings, market prices, repair costs, mechanical condition, or inspection results. "
         "Do not recalculate or change the XGBoost price estimate. "
         "The deterministic pricing_decision controls whether a customer-facing resale estimate may be shown. Never override it. If pricing_eligible is false, do not reveal or restate the audit-only base estimate; explain only the withholding_message and required next steps. "
-        "Fields with provenance vehicle_api are reported by the VehicleX registration lookup; describe them as API-reported facts, not as independently verified facts. "
+        "Fields with provenance vehicle_api are reported by the GB Systems registration lookup; describe them as API-reported facts, not as independently verified facts. "
         "Do not label Vehicle API fields as unverified. "
         "Distinguish API-reported facts from independently verified facts. "
         "YOLO damage detections are model-generated findings, not confirmed physical damage. "

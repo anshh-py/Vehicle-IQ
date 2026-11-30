@@ -41,6 +41,16 @@ _REGISTRATION_ALLOWED = {
     "fitness_expiry",
     "puc_expiry",
     "insurance_expiry",
+    "tax_expiry",
+    "insurance_provider",
+    "insurance_expiry_status",
+    "puc_expiry_status",
+    "provider_reported_age",
+    "registration_status",
+    "registration_state_code",
+    "body_type",
+    "cylinder_count",
+    "unladen_weight",
     "blacklisted",
     "engine_cc",
     "seats",
@@ -235,6 +245,11 @@ def _overall(
     # A failed or malformed source is treated as a failure of that source.
     if "failed" in states or "malformed" in states:
         return "partial" if states & {"available", "partial", "not_found"} else "failed"
+    # A source may be unavailable (provider down / not configured) while another
+    # succeeded. That is a partial result, not total unavailability: the
+    # unavailable source must not hide the successful data.
+    if "unavailable" in states and states & {"available", "partial", "not_found"}:
+        return "partial"
     return "unavailable"
 
 
@@ -261,6 +276,15 @@ def build_normalized_vehicle_record(
     for label, src in (("registration", reg_source), ("challan", challan), ("fastag", fastag)):
         if src.status in {"failed", "unavailable"} and src.error_code:
             errors.append({"source": label, "code": src.error_code})
+
+    # Surface per-provider failure reasons when the registration provider chain
+    # failed across all candidates (e.g. VehicleX + GB Systems). This is an
+    # additive, non-secret detail; blocks that carry no reasons behave as before.
+    reasons = vehicle_lookup.get("reasons") if isinstance(vehicle_lookup, dict) else None
+    if isinstance(reasons, list):
+        for reason in reasons:
+            if isinstance(reason, dict) and isinstance(reason.get("provider"), str) and isinstance(reason.get("reason"), str):
+                errors.append({"source": "registration", "provider": reason["provider"], "code": reason["reason"]})
 
     sources = {
         "registration": reg_source,

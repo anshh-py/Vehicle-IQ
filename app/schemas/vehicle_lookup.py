@@ -36,7 +36,18 @@ class VehicleRegistrationDetails(BaseModel):
     puc_expiry: date | None = None
     insurance_expiry: date | None = None
     blacklisted: bool | None = None
-    # Pricing-relevant fields from VehicleX
+    # GB Systems / compliance facts (all optional; never required for pricing)
+    registration_status: str | None = Field(default=None, max_length=60)
+    registration_state_code: str | None = Field(default=None, max_length=20)
+    body_type: str | None = Field(default=None, max_length=100)
+    cylinder_count: int | None = Field(default=None, ge=1, le=30)
+    unladen_weight: int | float | None = Field(default=None, ge=0, le=100000)
+    insurance_provider: str | None = Field(default=None, max_length=120)
+    insurance_expiry_status: str | None = Field(default=None, max_length=60)
+    puc_expiry_status: str | None = Field(default=None, max_length=60)
+    tax_expiry: date | None = None
+    provider_reported_age: int | None = Field(default=None, ge=0, le=100)
+    # Pricing-relevant fields supplied by the registration provider
     engine_cc: int | None = Field(default=None, ge=1, le=10000, description="Engine displacement in cubic centimetres.")
     seats: int | None = Field(default=None, ge=1, le=9, description="Number of seats.")
     max_power_bhp: float | None = Field(default=None, ge=0, le=2000, description="Maximum engine power in brake horsepower.")
