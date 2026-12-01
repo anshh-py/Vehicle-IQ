@@ -40,6 +40,12 @@
   let previewUrls = [];
   let assessmentId = null;
   let imageIds = [];
+  let selectedImageId = null;
+  const ocrResultsByImage = {};
+  // OCR image chosen automatically from the upload-time selection (the photo the
+  // user tagged, or the first suitable image). Used to auto-run OCR in the
+  // workflow instead of requiring a redundant post-upload selection step.
+  let autoOcrImageId = null;
   let latestWorkflow = null;
   let pricingVehicle = null;
   let workflowAssessmentId = null;
@@ -47,10 +53,26 @@
   let routeLoadSequence = 0;
 
   const $ = id => document.getElementById(id);
+  function decodeHtmlEntities(str) {
+    let value = String(str == null ? '' : str);
+    // Decode HTML character references at this single text boundary. Loop until
+    // stable so single- or double-encoded provider/DB strings render as normal
+    // text; decoding happens on a detached textarea, never on the live DOM, so
+    // it cannot execute markup or leak into attributes.
+    for (let i = 0; i < 3; i += 1) {
+      if (!value.includes('&')) return value;
+      const el = document.createElement('textarea');
+      el.innerHTML = value;
+      const decoded = el.value;
+      if (decoded === value) return value;
+      value = decoded;
+    }
+    return value;
+  }
   const node = (tag, className, text) => {
     const item = document.createElement(tag);
     if (className) item.className = className;
-    if (text !== undefined && text !== null) item.textContent = String(text);
+    if (text !== undefined && text !== null) item.textContent = decodeHtmlEntities(String(text));
     return item;
   };
 
@@ -76,11 +98,32 @@
     return registration.status === 'candidate' || registration.status === 'needs_review';
   }
 
+  function workflowLacksUsableRegistration(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const registration = report.registration_ocr_assessment || {};
+    // No usable registration hypothesis was derived from OCR (empty, invalid,
+    // or inconclusive text): manual input is required before any lookup.
+    return registration.status !== 'candidate' && registration.status !== 'needs_review';
+  }
+
   function ocrRegistrationCandidate(workflow) {
     const report = workflow?.stages?.report?.result?.report_data || {};
     const registration = report.registration_ocr_assessment || {};
     if (registration.status !== 'candidate' && registration.status !== 'needs_review') return '';
     return normalizeRegistration(registration.normalized_candidate || '');
+  }
+
+  function ocrRegistrationEvidence(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const registration = report.registration_ocr_assessment || {};
+    if (registration.status !== 'candidate' && registration.status !== 'needs_review') return null;
+    const candidate = normalizeRegistration(registration.normalized_candidate || '');
+    if (!candidate) return null;
+    return {
+      candidate,
+      confidence: typeof registration.confidence === 'number' ? registration.confidence : null,
+      sourceImageId: registration.source_image_id || null,
+    };
   }
 
   function requestError(message, status) {
@@ -399,6 +442,37 @@
     container.append(fact);
   }
 
+  function deriveLookupState(workflow, submittedRegistration) {
+    const report = workflow.stages?.report?.result?.report_data || {};
+    const lookup = report.vehicle_details_lookup || {};
+    const status = String(lookup.status || '').toLowerCase();
+    const err = String(lookup.error_code || '');
+    const hasDetails = !!(lookup.details && (lookup.details.registration_number || lookup.details.make || lookup.details.model));
+    const manual = Boolean(submittedRegistration || report.assessment?.registration_number || report.assessment?.registration_number_source === 'manual' || lookup.source === 'manual' || lookup.details?.source === 'manual');
+    // Successful lookup: provider returned usable vehicle details.
+    if (status === 'available' || status === 'partial' || status === 'completed') {
+      return { state: 'success', manual };
+    }
+    // Attempted but provider unavailable / failed / error.
+    if (status === 'failed' || status === 'unavailable') {
+      return { state: 'failed_provider_unavailable', manual };
+    }
+    if (err === 'provider_unavailable' || err === 'provider_failed' || err === 'lookup_failed' || err === 'lookup_storage_failed' || err === 'provider_disabled') {
+      return { state: err === 'provider_disabled' ? 'skipped_no_candidate' : 'failed_provider_unavailable', manual };
+    }
+    // Attempted, provider returned no result.
+    if (status === 'no_result' || status === 'no_match' || err === 'no_result' || err === 'no_match') {
+      return { state: 'no_result', manual };
+    }
+    if (hasDetails) return { state: 'success', manual };
+    // Not attempted: no valid registration candidate and no manual fallback.
+    if (err === 'registration_not_found' || err === 'registration_needs_review' || err === 'invalid_registration') {
+      return { state: 'skipped_no_candidate', manual };
+    }
+    if (manual) return { state: 'no_result', manual };
+    return { state: 'skipped_no_candidate', manual };
+  }
+
   function renderVehicle(workflow, submittedRegistration) {
     const content = $('vehicle-evidence');
     content.replaceChildren();
@@ -447,8 +521,21 @@
       registration_needs_review: 'The photo text did not provide a clear registration candidate, so lookup was skipped.',
       invalid_registration: 'The registration candidate was not in a supported format, so lookup was skipped.',
     };
-    if (lookup.error_code) {
-      content.append(node('p', 'quiet-copy', lookupMessages[lookup.error_code] || 'Vehicle registration details are unavailable.'));
+    const lk = deriveLookupState(workflow, submittedRegistration);
+    if (lk.state === 'success') {
+      content.append(node('p', 'quiet-copy', lk.manual
+        ? 'Registration supplied manually; the vehicle lookup subsequently succeeded and returned vehicle details.'
+        : 'Vehicle lookup succeeded and returned vehicle details.'));
+    } else if (lk.state === 'failed_provider_unavailable') {
+      content.append(node('p', 'inspection-warn', 'The vehicle details provider was unavailable. The lookup was attempted but no registration details were retrieved.'));
+    } else if (lk.state === 'no_result') {
+      content.append(node('p', 'quiet-copy', 'The vehicle lookup was attempted but returned no result.'));
+    } else {
+      if (lookup.error_code && lookupMessages[lookup.error_code]) {
+        content.append(node('p', 'quiet-copy', lookupMessages[lookup.error_code]));
+      } else {
+        content.append(node('p', 'quiet-copy', 'No supported registration number was found, so lookup was skipped.'));
+      }
     }
     const recognized = Array.isArray(ocr.result) ? ocr.result.filter(item => item.status === 'completed' && item.text) : [];
     if (recognized.length) {
@@ -461,7 +548,6 @@
     } else {
       content.append(node('p', 'quiet-copy', 'No readable text was returned from the photos. Text recognition does not verify vehicle identity.'));
     }
-    content.append(node('p', 'quiet-copy', 'Photo text is evidence for your review. Verify registration documents in person.'));
   }
 
   function renderVehicleSpecs(workflow) {
@@ -511,6 +597,7 @@
 
   function renderCondition(workflow) {
     const content = $('condition-findings');
+    if (!content) return;
     content.replaceChildren();
     const stage = workflow.stages?.damage_detection || {};
     const [status, tone] = cleanStatus(stage.status);
@@ -833,6 +920,7 @@
   function renderPrice(workflow) {
     const content = $('price-content');
     const prompt = $('pricing-details-prompt');
+    if (!content || !prompt) return;
     content.replaceChildren();
     prompt.hidden = true;
     const stage = workflow.stages?.pricing || {};
@@ -862,6 +950,18 @@
         prelim.append(node('strong', '', money(preliminaryBase)));
         prelim.append(node('p', '', 'Unadjusted research-model estimate before damage or repair-cost adjustment. Not verified market value.'));
         content.append(prelim);
+      }
+      // Surface the canonical buyer-facing indicative estimate (the same value
+      // used by Price Perspective / Valuation Comparison) prominently when its
+      // inputs support it. It is clearly labelled preliminary/indicative and
+      // never presented as a verified condition-adjusted valuation.
+      const canonicalEstimate = Number(report?.price_perspective?.buyer_facing_estimate_inr);
+      if (Number.isFinite(canonicalEstimate) && canonicalEstimate > 0) {
+        const ic = node('div', 'price-highlight');
+        ic.append(node('small', '', 'INDICATIVE BUYER-FACING ESTIMATE · INR'));
+        ic.append(node('strong', '', money(canonicalEstimate)));
+        ic.append(node('p', '', 'Preliminary, indicative estimate computed from the asking price and repair-adjusted model estimate. Not a verified market value or professional appraisal.'));
+        content.append(ic);
       }
       content.append(node('p', 'valuation-withheld', decision.withholding_message || 'A reliable condition-adjusted resale estimate is unavailable.'));
       if (decision.condition_category) content.append(node('p', 'quiet-copy', `Condition status: ${String(decision.condition_category).replace(/_/g, ' ')}. Condition-adjusted valuation is withheld.`));
@@ -929,8 +1029,34 @@
     const report = workflow?.stages?.report?.result?.report_data || {};
     const narrative = report.llm_narrative || report.llmNarrative;
     const container = $('report-shell');
-    if (!container || !narrative) return;
+    if (!container) return;
     container.querySelector('section.llm-narrative')?.remove();
+    if (!narrative) {
+      // Real draft reports may have no narrative (LLM disabled / provider
+      // unavailable). Show an explicit, safe unavailable state instead of
+      // silence, and surface the recorded provider/generation status.
+      const gen = report.llm_generation || {};
+      let why = 'The AI narrative provider returned no validated output.';
+      if (gen.status === 'unavailable') {
+        if (gen.reason === 'llm_disabled_or_not_configured') {
+          why = 'AI narrative generation is disabled or the provider is not configured.';
+        } else if (gen.reason) {
+          why = `AI narrative generation was unavailable (${String(gen.reason).replace(/_/g, ' ')}).`;
+        } else {
+          why = 'The AI narrative provider was unavailable or returned no validated output.';
+        }
+      } else if (gen.status === 'reused' || gen.status === 'generated') {
+        why = 'An AI-generated narrative is not attached to this report snapshot.';
+      }
+      const section = node('section', 'report-section llm-narrative narrative-unavailable');
+      section.dataset.tone = 'warn';
+      section.append(node('h3', '', 'AI-generated inspection narrative'));
+      section.append(node('p', 'narrative-unavailable-note', why + ' The remaining report sections reflect verified system data.'));
+      const footnote = container.querySelector('.report-footnote');
+      if (footnote) footnote.insertAdjacentElement('beforebegin', section);
+      else container.append(section);
+      return;
+    }
     const section = node('section', 'report-section llm-narrative');
     section.append(node('h3', '', 'AI-generated inspection narrative'));
     section.append(node('p', 'quiet-copy', 'AI-generated explanation based only on the structured assessment evidence. This is not a professional mechanical inspection.'));
@@ -966,7 +1092,11 @@
       });
       section.append(block);
     });
-    container.append(section);
+    // Place the narrative immediately before the report footnote (the last
+    // element before the footer), matching the unavailable-path placement.
+    const footnote = container.querySelector('.report-footnote');
+    if (footnote) footnote.insertAdjacentElement('beforebegin', section);
+    else container.append(section);
   }
 
 
@@ -982,6 +1112,7 @@
 
   function renderRecommendation(workflow) {
     const content = $('recommendation-content');
+    if (!content) return;
     content.replaceChildren();
     const reportStage = workflow.stages?.report;
     const report = reportStage?.result?.report_data;
@@ -1027,7 +1158,7 @@
     const report = reportStage?.result?.report_data;
     $('sample-report-banner').hidden = !sampleReportActive;
     const market = report?.market_valuation || {};
-    const marketListings = Array.isArray(market.market_research_results)
+    let marketListings = Array.isArray(market.market_research_results)
       ? market.market_research_results.filter(listing =>
         listing
         && listing.priced_used_listing !== false
@@ -1055,20 +1186,54 @@
     const estimate = decision.pricing_eligible === true
       ? (decision.customer_facing_estimate_inr || recommendation.ml_estimate_inr)
       : null;
+    const pp = report?.price_perspective || {};
+    const canonicalEstimate = pp.buyer_facing_estimate_inr != null
+      ? pp.buyer_facing_estimate_inr
+      : null;
+    // One canonical buyer-facing estimate across all report sections: prefer the
+    // midpoint computed by the price-perspective builder, falling back to the
+    // condition-adjusted research estimate when the midpoint is unavailable.
+    const heroEstimate = canonicalEstimate != null ? canonicalEstimate : estimate;
+    // Price-spread comparability gate: only show listings whose asking price is
+    // within ₹1,00,000 of the subject vehicle's reference price. The subject's
+    // asking price is the primary reference; when unavailable, fall back to the
+    // indicative buyer-facing / condition-adjusted estimate.
+    const MAX_LISTING_PRICE_SPREAD = 100000;
+    const referencePrimary = Number(recommendation.asking_price_inr) || Number(report?.assessment?.asking_price_inr) || 0;
+    const referenceFallback = Number(canonicalEstimate) || Number(estimate) || Number(recommendation.ml_estimate_inr) || 0;
+    const listingReferencePrice = referencePrimary || referenceFallback;
+    const priceFilterApplied = listingReferencePrice > 0;
+    if (priceFilterApplied) {
+      marketListings = marketListings.filter(listing => {
+        const asking = Number(listing.asking_price_inr != null ? listing.asking_price_inr : listing.advertised_price_inr);
+        return Number.isFinite(asking) && Math.abs(asking - listingReferencePrice) <= MAX_LISTING_PRICE_SPREAD;
+      });
+    }
+    const heroRange = Array.isArray(pp.final_indicative_range_inr) && pp.final_indicative_range_inr.length === 2
+      ? `${money(pp.final_indicative_range_inr[0])} – ${money(pp.final_indicative_range_inr[1])}`
+      : resalePriceRange(heroEstimate);
+    // One canonical headline: when a computed indicative estimate exists (even if
+    // condition-adjusted valuation is withheld) it is shown, explicitly labelled
+    // preliminary/indicative rather than as an established valuation.
+    const headlineLabel = heroEstimate != null
+      ? 'INDICATIVE ESTIMATED RESALE PRICE'
+      : (decision.pricing_eligible === true ? 'ESTIMATED RESALE PRICE' : 'RESALE VALUATION WITHHELD');
     const estimateTile = node('section', 'report-price-hero');
     estimateTile.setAttribute('aria-label', 'Estimated resale price');
-    estimateTile.append(node('p', 'report-price-label', decision.pricing_eligible === true ? 'ESTIMATED RESALE PRICE' : 'RESALE VALUATION WITHHELD'));
+    estimateTile.append(node('p', 'report-price-label', headlineLabel));
     estimateTile.append(node(
       'strong',
       'report-price-range',
-      resalePriceRange(estimate) || 'Not available',
+      heroEstimate != null ? money(heroEstimate) : (heroRange || 'Not available'),
     ));
     estimateTile.append(node(
       'p',
       'report-price-method',
-      decision.pricing_eligible !== true
-        ? (decision.withholding_message || 'A condition-adjusted resale estimate is not available.')
-        : 'Rounded to the nearest ₹10,000 band from the research model estimate; not a confidence interval.',
+      heroEstimate != null
+        ? (pp.buyer_facing_estimate_label || 'Indicative buyer-facing estimate; preliminary and not a verified market value.')
+        : (decision.pricing_eligible !== true
+          ? (decision.withholding_message || 'A condition-adjusted resale estimate is not available.')
+          : 'Rounded to the nearest ₹10,000 band from the research model estimate; not a confidence interval.'),
     ));
     estimateTile.append(node(
       'p',
@@ -1102,7 +1267,7 @@
       chart.append(node('h4', '', 'Market comparison · synthetic listings'));
       const cap = Math.max(...listingPrices, Number(estimate) || 0, Number(recommendation.asking_price_inr) || 0);
       const bar = (label, value, tone) => {
-        if (!Number.isFinite(Number(value))) return;
+        if (value == null || !Number.isFinite(Number(value)) || Number(value) <= 0) return;
         const row = node('div', 'market-chart-row');
         const barTrack = node('div', 'market-chart-track');
         const fill = node('div', `market-chart-fill ${tone || ''}`);
@@ -1138,13 +1303,19 @@
     });
     if (listingList.childElementCount) {
       marketCopy.append(listingList);
+    } else if (priceFilterApplied) {
+      marketCopy.append(node('p', '', 'No comparable listings were within ₹1,00,000 of the subject vehicle\'s reference price, so none are shown.'));
     } else {
       marketCopy.append(node('p', '', 'No sourced used-car listings found.'));
     }
     marketRegion.append(marketCopy);
-    const priceCard = document.querySelector('.valuation-card');
-    priceCard.querySelector('.market-unavailable')?.remove();
-    priceCard.append(marketRegion);
+    // The market region lives in a persistent container that is never removed by
+    // the real composer nor wiped by the extras-shell replaceChildren(), so it
+    // survives report re-renders and does not depend on a .valuation-card that
+    // the real render path removes.
+    const marketBox = persistentChild('report-market-region');
+    marketBox.replaceChildren();
+    marketBox.append(marketRegion);
     shell.hidden = false;
   }
 
@@ -1413,7 +1584,25 @@
     return shell;
   }
 
+  function removeReportShell(id) {
+    document.querySelector('#' + id)?.remove();
+  }
+
+  // Make sample and real report rendering mutually exclusive: before rendering a
+  // sample report, drop any DOM left behind by a real assessment (its extras shell
+  // and its standalone summary card); before rendering a real report, drop the
+  // sample extras shell. This is the core fix for sample/real DOM contamination.
+  function enterSampleRenderMode() {
+    removeReportShell('real-extras');
+    document.querySelector('.summary-card.real-summary')?.remove();
+  }
+
+  function enterRealRenderMode() {
+    removeReportShell('sample-extras');
+  }
+
   function renderSamplePremium(workflow) {
+    enterSampleRenderMode();
     const report = workflow?.stages?.report?.result?.report_data || {};
     const assessment = report.assessment || {};
     const vehicle = assessment.vehicle_details || {};
@@ -1588,6 +1777,7 @@
     disclaimer.append(node('p', '', 'The vehicle, registration, photographs, damage findings, model outputs, listings and prices in this report are entirely fictional demo data produced for portfolio display. No live lookup, OCR, damage-inference, market or valuation API was queried. These results are not evidence about any real vehicle and are not a substitute for an independent inspection.'));
     summary.append(disclaimer);
     shell.append(summary);
+    placeNarrativeLast();
   }
 
   function realExtrasShell() {
@@ -1613,7 +1803,8 @@
     const hasSubmittedMakeModel = submitted.make || submitted.model || submitted.variant;
     if (!hasVerifiedMakeModel && !hasSubmittedMakeModel) return null;
 
-    const lookupUnavailable = ['unavailable', 'failed'].includes(lookup.status) || lookup.error_code;
+    const lkState = deriveLookupState(workflow, assessment.registration_number);
+    const lookupUnavailable = lkState.state === 'failed_provider_unavailable' || lkState.state === 'skipped_no_candidate';
     const em = v => v !== null && v !== undefined && String(v).trim() !== '' ? v : null;
     const pick = (verifyKey, submitKeys) => em(details[verifyKey])
       || (submitKeys || []).map(k => em(submitted[k])).find(Boolean) || null;
@@ -1621,7 +1812,26 @@
     const make = pick('make', ['make']) || pick(null, ['brand']);
     const model = pick('model', ['model']);
     const variant = pick('variant', ['variant']);
-    const year = pick('manufacturing_year', ['registration_year', 'year']);
+    // Model year: prefer a trusted model/spec year over the provider-reported
+    // manufacturing_year, which some providers populate from a registration-year
+    // alias (e.g. regyear). A registration-year alias is never treated as proof
+    // of manufacturing/model year. Registration year is preserved separately.
+    const registrationYear = em(submitted.registration_year)
+      || (em(submitted.registration_date) ? String(em(submitted.registration_date)).slice(0, 4) : null)
+      || (em(details.registration_date) ? String(em(details.registration_date)).slice(0, 4) : null)
+      || em(details.registration_year)
+      || em(details.year);
+    const modelYear = em(submitted.model_year)
+      || em(submitted.spec_year)
+      || em(submitted.year)
+      || em(details.model_year)
+      || em(details.spec_year)
+      || (registrationYear && em(details.manufacturing_year) && String(em(details.manufacturing_year)) !== registrationYear
+        ? em(details.manufacturing_year)
+        : null)
+      || (registrationYear && em(submitted.manufacturing_year) && String(em(submitted.manufacturing_year)) !== registrationYear
+        ? em(submitted.manufacturing_year)
+        : null);
     const fuel = pick('fuel_type', ['fuel_type', 'fuel']);
     const reg = assessment.registration_number || details.registration_number;
     const ask = Number(recommendation.asking_price_inr) || Number(assessment.asking_price_inr) || 0;
@@ -1632,7 +1842,14 @@
     idHead.append(node('span', 'report-index', '★'));
     const idTitleBlock = node('div');
     idTitleBlock.append(node('h3', 'identity-card-title', 'Vehicle identity card'));
-    idTitleBlock.append(node('p', '', lookupUnavailable ? 'Provider unavailable · details shown are user-supplied' : 'Verified and supplied vehicle details'));
+    const ocrStage = report.stages?.ocr || {};
+    const ocrUnavailable = ocrStage.status === 'unavailable' || ocrStage.status === 'failed';
+    const regSource = assessment.registration_number_source || lookup.source || 'ocr';
+    const regManual = regSource === 'manual' || (!reg && lookupUnavailable);
+    idTitleBlock.append(node('p', '',
+      lookupUnavailable && !regManual ? 'Provider unavailable · details shown are user-supplied' :
+      regManual ? 'Registration supplied manually; vehicle details returned by the vehicle API' :
+      'Verified and supplied vehicle details'));
     idHead.append(idTitleBlock);
     const statusKey = String(recommendation.status || 'insufficient_evidence').toLowerCase();
     idHead.append(node('span', 'verdict-chip ' + statusKey, String(recommendation.status || 'insufficient_evidence').replace(/_/g, ' ')));
@@ -1640,7 +1857,7 @@
 
     const idBody = node('div', 'identity-body');
     const idLine = node('div', 'identity-vehicle-line');
-    const titleLine = [year, make, model, variant].filter(Boolean).join(' ');
+    const titleLine = [modelYear, make, model, variant].filter(Boolean).join(' ');
     idLine.append(node('h4', '', titleLine || 'Vehicle details'));
     if (reg) idLine.append(node('p', 'identity-reg', 'Registration: ' + reg));
     idBody.append(idLine);
@@ -1671,11 +1888,17 @@
       if (source) fact.append(node('span', 'spec-source', '(' + srcLabel(source) + ')'));
       factGrid.append(fact);
     };
-    addFact('Registration number', reg, 'user_input');
+    addFact('Registration number', reg, regManual ? 'user_input' : 'vehicle_api');
+    if (regManual) {
+      idBody.append(node('p', 'quiet-copy', 'OCR found no readable registration number; the registration was entered manually. It is not OCR-verified.'));
+    } else if (ocrUnavailable) {
+      idBody.append(node('p', 'quiet-copy', 'OCR found no readable registration number; the registration was supplied through the vehicle lookup.'));
+    }
+    addFact('Registration year', registrationYear, provenance.registration_year);
     addFact('Brand', make, provenance.make);
     addFact('Model', model, provenance.model);
     addFact('Variant', variant, provenance.variant);
-    addFact('Year', year, provenance.registration_year);
+    addFact('Model year', modelYear, provenance.manufacturing_year || provenance.year);
     addFact('Fuel type', fuel, provenance.fuel_type);
     addFact('Engine · cc', details.engine_cc || submitted.engine_cc, provenance.engine_cc);
     addFact('Max power · bhp', details.max_power_bhp || submitted.max_power_bhp, provenance.max_power_bhp);
@@ -1699,22 +1922,21 @@
     const report = workflow?.stages?.report?.result?.report_data || {};
     const imageRecords = Array.isArray(report.images) ? report.images : [];
     const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
-    if (!imageRecords.length || !findings.length) return null;
-    const findingImageIds = new Set(findings.map(f => f.image_id).filter(Boolean));
-    const galleryImages = imageRecords.filter(img => findingImageIds.has(img.id));
-    if (!galleryImages.length) return null;
+    if (!imageRecords.length) return null;
 
     const gallery = node('section', 'report-card gallery-card');
     const gHead = node('div', 'report-card-heading');
-    gHead.append(node('span', 'report-index', '05'));
+    gHead.append(node('span', 'report-index', '06'));
     const gTitle = node('div');
-    gTitle.append(node('h3', '', 'Photo gallery'));
-    gTitle.append(node('p', '', 'Original uploaded photographs associated with damage findings'));
-    gHead.append(gTitle, node('span', 'result-status', galleryImages.length + ' damage photo' + (galleryImages.length === 1 ? '' : 's')));
+    gTitle.append(node('h3', '', 'Submitted photos'));
+    gTitle.append(node('p', '', 'Every photo you uploaded, with damage annotations overlaid where the model localised them.'));
+    gHead.append(gTitle, node('span', 'result-status', imageRecords.length + ' photo' + (imageRecords.length === 1 ? '' : 's')));
     gallery.append(gHead);
     const gridEl = node('div', 'gallery-grid');
-    galleryImages.forEach(image => {
+    const svgNamespace = 'http://www.w3.org/2000/svg';
+    imageRecords.forEach(image => {
       const cell = node('figure', 'gallery-item');
+      const frame = node('div', 'gallery-image-frame');
       const img = document.createElement('img');
       img.loading = 'lazy';
       const photoIndex = imageIds.indexOf(image.id);
@@ -1724,14 +1946,207 @@
       else if (metaSrc) img.src = metaSrc;
       else { img.dataset.imageId = image.id; img.classList.add('condition-photo'); }
       const findingsForImage = findings.filter(f => f.image_id === image.id);
-      const cap = findingsForImage.map(f => String(f.damage_type || 'Damage').replace(/_/g, ' ')).join(' · ')
-        || image.original_filename || 'Damage photograph';
-      img.alt = cap;
-      cell.append(img, node('figcaption', '', cap));
+      const outcome = image.inspection_outcome || image.damage_inspection_status;
+      let statusText;
+      if (findingsForImage.length) statusText = 'Damage detected';
+      else if (outcome === 'completed_no_findings') statusText = 'No damage detected';
+      else if (outcome === 'failed' || outcome === 'inference_failed') statusText = 'Detection failed';
+      else if (outcome === 'unavailable' || outcome === 'inspection_unavailable' || outcome === 'ineligible') statusText = 'Detection unavailable';
+      else statusText = 'No detection result';
+      const cap = image.original_filename || 'Submitted photo';
+      img.alt = cap + ' · ' + statusText;
+      frame.append(img);
+      const annotation = document.createElementNS(svgNamespace, 'svg');
+      annotation.classList.add('damage-annotation-layer');
+      annotation.setAttribute('aria-hidden', 'true');
+      frame.append(annotation);
+      findingsForImage.forEach(finding => {
+        const box = finding.bounding_box;
+        if (!box || !['x1', 'y1', 'x2', 'y2'].every(key => Number.isFinite(Number(box[key])))) return;
+        const addAnnotation = () => {
+          if (!img.naturalWidth || !img.naturalHeight) return;
+          let { x1, y1, x2, y2 } = Object.fromEntries(['x1', 'y1', 'x2', 'y2'].map(key => [key, Number(box[key])]));
+          if ([x1, y1, x2, y2].every(value => value >= 0 && value <= 1)) {
+            x1 *= img.naturalWidth; x2 *= img.naturalWidth;
+            y1 *= img.naturalHeight; y2 *= img.naturalHeight;
+          }
+          if (x2 <= x1 || y2 <= y1) return;
+          annotation.setAttribute('viewBox', '0 0 ' + img.naturalWidth + ' ' + img.naturalHeight);
+          const rect = document.createElementNS(svgNamespace, 'rect');
+          rect.setAttribute('x', String(x1)); rect.setAttribute('y', String(y1));
+          rect.setAttribute('width', String(x2 - x1)); rect.setAttribute('height', String(y2 - y1));
+          rect.classList.add('damage-box');
+          rect.setAttribute('aria-label', String(finding.damage_type || 'Damage') + ' detected region');
+          annotation.append(rect);
+          const conf = Number(finding.confidence);
+          const labelText = String(finding.damage_type || 'Damage').replace(/_/g, ' ')
+            + (Number.isFinite(conf) && conf >= 0 && conf <= 1 ? ' ' + (conf * 100).toFixed(0) + '%' : '');
+          const label = document.createElementNS(svgNamespace, 'text');
+          label.setAttribute('x', String(x1)); label.setAttribute('y', String(Math.max(y1 - 4, 12)));
+          label.setAttribute('class', 'damage-box-label');
+          label.textContent = labelText;
+          annotation.append(label);
+        };
+        if (img.complete) addAnnotation();
+        else img.addEventListener('load', addAnnotation, { once: true });
+      });
+      const fig = node('figcaption', '', cap + ' · ' + statusText);
+      fig.classList.add('gallery-status');
+      cell.append(frame, fig);
+      // Per-image selection: clicking a photo makes it the active image, so an
+      // explicit OCR action later runs only on this image and never on all
+      // uploaded photos automatically.
+      cell.classList.toggle('selected', image.id === selectedImageId);
+      cell.setAttribute('aria-pressed', String(image.id === selectedImageId));
+      cell.setAttribute('role', 'button');
+      cell.tabIndex = 0;
+      const selectThisImage = () => {
+        selectedImageId = image.id;
+        gridEl.querySelectorAll('.gallery-item').forEach(item => {
+          const active = item.dataset.imageId === image.id;
+          item.classList.toggle('selected', active);
+          item.setAttribute('aria-pressed', String(active));
+        });
+        updateOcrPanel(assessmentId, image.id, findings);
+      };
+      cell.addEventListener('click', selectThisImage);
+      cell.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          selectThisImage();
+        }
+      });
+      cell.dataset.imageId = image.id;
       gridEl.append(cell);
     });
     gallery.append(gridEl);
+    const ocrPanel = node('section', 'selected-image-ocr');
+    ocrPanel.setAttribute('aria-labelledby', 'selected-image-ocr-title');
+    gallery.append(ocrPanel);
+    renderOcrPanel(assessmentId, selectedImageId, [], ocrPanel);
     return gallery;
+  }
+
+  // Wire an explicit OCR action to the currently selected image only. The
+  // single-image OCR endpoint is used; the result is stored keyed by the image
+  // id so switching photos never shows another image's extracted text.
+  async function updateOcrPanel(assessmentIdValue, imageId, findings) {
+    const panel = document.querySelector('.selected-image-ocr');
+    if (!panel) return;
+    await renderOcrPanel(assessmentIdValue, imageId, findings, panel);
+  }
+
+  async function renderOcrPanel(assessmentIdValue, imageId, findings, panel) {
+    if (!panel) return;
+    if (!imageId) {
+      panel.replaceChildren();
+      // Customer-facing reports never surface optical character recognition
+      // confidence output. Text extraction remains available only as an
+      // explicit per-photo action once a photo is selected below.
+      panel.append(node('p', 'input-required', 'Select a photo above to extract text from it.'));
+      return;
+    }
+    panel.replaceChildren();
+    const head = node('div', 'selected-image-ocr-head');
+    head.append(node('span', 'report-index', 'OCR'));
+    const title = node('div');
+    title.append(node('h3', '', 'Extract text from selected photo'));
+    title.append(node('p', '', 'Runs only on the photo you selected.'));
+    head.append(title);
+    panel.append(head);
+    const cta = node('button', 'ocr-action-button', 'Extract text');
+    cta.type = 'button';
+    const state = ocrResultsByImage[imageId];
+    const setStatus = (message) => {
+      panel.querySelector('.ocr-result')?.remove();
+      panel.append(node('p', 'ocr-result', message));
+    };
+    cta.addEventListener('click', async () => {
+      cta.disabled = true;
+      cta.textContent = 'Extracting…';
+      try {
+        const data = await post(`/${encodeURIComponent(assessmentIdValue)}/images/${encodeURIComponent(imageId)}/ocr`, {
+          timeoutMs: 90_000,
+        });
+        ocrResultsByImage[imageId] = { status: 'completed', text: data.text, confidence: data.confidence };
+        cta.disabled = false;
+        cta.textContent = 'Extract text again';
+        renderOcrResult(panel, ocrResultsByImage[imageId]);
+      } catch (error) {
+        ocrResultsByImage[imageId] = { status: 'failed', error: error.message };
+        cta.disabled = false;
+        cta.textContent = 'Extract text';
+        renderOcrResult(panel, ocrResultsByImage[imageId]);
+      }
+    });
+    const actions = node('div', 'ocr-actions');
+    actions.append(cta);
+    panel.append(actions);
+    if (state) renderOcrResult(panel, state);
+  }
+
+  function renderOcrResult(panel, state) {
+    panel.querySelector('.ocr-result')?.remove();
+    const result = node('div', 'ocr-result');
+    if (!state) return;
+    if (state.status === 'completed') {
+      result.append(node('p', 'ocr-text', state.text));
+      if (Number.isFinite(Number(state.confidence))) {
+        result.append(node('p', 'ocr-confidence', `Confidence: ${(Number(state.confidence) * 100).toFixed(0)}%`));
+      }
+    } else {
+      result.append(node('p', 'ocr-error', state.error || 'Text extraction could not be completed.'));
+    }
+    panel.append(result);
+  }
+
+  // Dedicated damage-results gallery. It shows only images with model-generated
+  // damage findings (never every uploaded image), keeps the total uploaded count
+  // separate, and reports inference failures distinctly instead of treating them
+  // as damage-free.
+  function renderRealDamageResultsGallery(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const imageRecords = Array.isArray(report.images) ? report.images : [];
+    const damageMap = canonicalPerImageDamage(report);
+    if (!imageRecords.length) return null;
+
+    const withFindings = imageRecords.filter(image => (damageMap[image.id]?.findings || []).length > 0);
+    const failedImages = imageRecords.filter(image =>
+      ['failed', 'inference_failed'].includes(damageMap[image.id]?.outcome || image.inspection_outcome || '')
+    );
+
+    const card = node('section', 'report-card damage-results-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '05'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Damage results'));
+    titleBlock.append(node('p', '', 'Only images with detected damage are shown here.'));
+    head.append(titleBlock, node('span', 'result-status', imageRecords.length + ' photo' + (imageRecords.length === 1 ? '' : 's') + ' uploaded'));
+    card.append(head);
+
+    if (!withFindings.length) {
+      card.append(node('p', 'quiet-copy', 'No damage detected in the uploaded images.'));
+    } else {
+      const grid = node('div', 'gallery-grid');
+      withFindings.forEach(image => {
+        const cell = node('figure', 'gallery-item');
+        const frame = node('div', 'gallery-image-frame');
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        const preview = image.src || image.preview_url || null;
+        if (preview) img.src = preview;
+        else { img.dataset.imageId = image.id; img.classList.add('condition-photo'); }
+        img.alt = (image.original_filename || 'Submitted photo') + ' · Damage detected';
+        frame.append(img);
+        cell.append(frame, node('figcaption', 'gallery-status', (image.original_filename || 'Submitted photo') + ' · Damage detected'));
+        grid.append(cell);
+      });
+      card.append(grid);
+    }
+    if (failedImages.length) {
+      card.append(node('p', 'quiet-copy', `${failedImages.length} image${failedImages.length === 1 ? '' : 's'} had a detection failure and are not included above.`));
+    }
+    return card;
   }
 
   function renderRealValuationComparison(workflow) {
@@ -1750,7 +2165,7 @@
 
     const compare = node('section', 'report-card compare-card');
     const cHead = node('div', 'report-card-heading');
-    cHead.append(node('span', 'report-index', '06'));
+    cHead.append(node('span', 'report-index', '07'));
     const cTitle = node('div');
     cTitle.append(node('h3', '', 'Valuation comparison'));
     cTitle.append(node('p', '', 'How the price is built from available evidence'));
@@ -1764,30 +2179,48 @@
       rows.append(r);
     };
 
-    if (!eligible) {
-      row('Condition-adjusted resale estimate', 'Withheld', 'warn');
+    const n = v => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
+    const baseN = n(base), adjustedN = n(adjusted), repairN = n(repairDeduction), askN = n(ask), diffN = n(diff);
+
+    // Base ML valuation is shown exactly once, whenever a valid model
+    // prediction exists, independently of whether a condition-adjusted value
+    // was computed. It is never presented as a condition-adjusted figure.
+    if (eligible) {
+      if (baseN !== null) row('Base ML estimate (not condition-adjusted)', money(baseN), '');
+      if (repairN !== null) row('Repair deduction for identified defects', '−' + money(repairN), 'neg');
+      if (adjustedN !== null) row('Condition-adjusted resale estimate', money(adjustedN), 'accent');
+      if (askN !== null) row("Seller's asking price", money(askN), 'warn');
+      if (diffN !== null) row('Difference vs condition-adjusted estimate', '+' + money(diffN) + (pct != null && Number.isFinite(Number(pct)) ? ' (' + Number(pct).toFixed(1) + '%)' : ''), 'warn');
+      if (Array.isArray(target) && target.length === 2) row('Recommended target negotiation range', money(Number(target[0])) + ' – ' + money(Number(target[1])), 'hint');
       compare.append(rows);
-      compare.append(node('p', 'quiet-copy', decision.withholding_message || 'A reliable condition-adjusted resale estimate is not available for this vehicle.'));
+      compare.append(node('p', 'quiet-copy', 'Figures come from the assessment evidence. Unsupported fields are omitted rather than estimated.'));
       return compare;
     }
 
-    const n = v => v !== null && v !== undefined && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null;
-    const baseN = n(base), adjustedN = n(adjusted), repairN = n(repairDeduction), askN = n(ask), diffN = n(diff);
-    if (baseN !== null) row('Research model estimate (base)', money(baseN), '');
-    if (repairN !== null) row('Repair deduction for identified defects', '−' + money(repairN), 'neg');
-    if (adjustedN !== null) row('Condition-adjusted resale estimate', money(adjustedN), 'accent');
+    row('Condition-adjusted resale estimate', 'Unavailable', 'warn');
+    const pp = report.price_perspective || {};
+    const canonical = pp.buyer_facing_estimate_inr != null ? Number(pp.buyer_facing_estimate_inr) : null;
+    // When a computed indicative estimate exists it is surfaced as a clearly
+    // labelled preliminary/indicative figure, never as an established valuation.
+    if (canonical !== null && Number.isFinite(canonical) && canonical > 0) {
+      row('Indicative buyer-facing estimate (preliminary)', money(canonical), 'accent');
+    }
     if (askN !== null) row("Seller's asking price", money(askN), 'warn');
-    if (diffN !== null) row('Difference vs condition-adjusted estimate', '+' + money(diffN) + (pct != null && Number.isFinite(Number(pct)) ? ' (' + Number(pct).toFixed(1) + '%)' : ''), 'warn');
-    if (Array.isArray(target) && target.length === 2) row('Recommended target negotiation range', money(Number(target[0])) + ' – ' + money(Number(target[1])), 'hint');
-    if (!rows.childElementCount) row('Valuation comparison', 'Not available');
+    if (baseN !== null) row('Base ML estimate (not condition-adjusted)', money(baseN), '');
     compare.append(rows);
-    compare.append(node('p', 'quiet-copy', 'Figures come from the assessment evidence. Unsupported fields are omitted rather than estimated.'));
+    if (baseN !== null) {
+      compare.append(node('p', 'quiet-copy', 'Research-only model output. Not a verified market value, professional appraisal, or condition-adjusted resale valuation.'));
+    }
+    compare.append(node('p', 'quiet-copy', decision.withholding_message || 'A reliable condition-adjusted resale estimate is not available for this vehicle.'));
+    if (canonical !== null) {
+      compare.append(node('p', 'quiet-copy', pp.buyer_facing_estimate_label || 'The indicative figure is an estimate, not a verified market value or professional appraisal.'));
+    }
     return compare;
   }
 
   function renderRealRiskIndicators(workflow) {
     const report = workflow?.stages?.report?.result?.report_data || {};
-    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const findings = Object.values(canonicalPerImageDamage(report)).flatMap(entry => entry.findings);
     const recommendation = report.buyer_recommendation || {};
     const assessment = report.assessment || {};
     const vehicle = assessment.vehicle_details || {};
@@ -1814,7 +2247,16 @@
 
     [['Insurance', vehicle.insurance_expiry], ['PUC', vehicle.puc_valid_until]].forEach(([what, date]) => {
       if (!date) return;
-      risks.push({ title: what + ' expiry recorded', level: 'medium', note: 'Shown valid to ' + date + '; verify current validity before purchase.', next: 'Confirm ' + what.toLowerCase() + ' is active.' });
+      const parsed = new Date(date);
+      const expired = !Number.isNaN(parsed.getTime()) && parsed.getTime() < Date.now();
+      risks.push({
+        title: expired ? what + ' expired' : what + ' expiry recorded',
+        level: expired ? 'high' : 'medium',
+        note: expired
+          ? 'Recorded ' + what.toLowerCase() + ' expiry (' + date + ') is in the past. Confirm its current status against the latest documents.'
+          : 'Shown valid to ' + date + '; verify current validity before purchase.',
+        next: 'Confirm ' + what.toLowerCase() + ' against current documents.',
+      });
     });
 
     if (vehicle.odometer_km != null) {
@@ -1838,7 +2280,7 @@
     if (!risks.length) return null;
     const risk = node('section', 'report-card risk-card');
     const rHead = node('div', 'report-card-heading');
-    rHead.append(node('span', 'report-index', '07'));
+    rHead.append(node('span', 'report-index', '08'));
     const rTitle = node('div');
     rTitle.append(node('h3', '', 'Risk indicators'));
     rTitle.append(node('p', '', 'Risks from available assessment evidence'));
@@ -1868,7 +2310,7 @@
 
     const summary = node('section', 'report-card summary-card');
     const sHead = node('div', 'report-card-heading');
-    sHead.append(node('span', 'report-index', '08'));
+    sHead.append(node('span', 'report-index', '09'));
     const sTitle = node('div');
     sTitle.append(node('h3', '', 'Buy recommendation & disclaimers'));
     sTitle.append(node('p', '', 'Final verdict based on available evidence'));
@@ -1899,12 +2341,13 @@
 
   function renderRealAssessmentSummary(workflow) {
     const report = workflow?.stages?.report?.result?.report_data || {};
-    const findings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const findings = Object.values(canonicalPerImageDamage(report)).flatMap(entry => entry.findings);
     const recommendation = report.buyer_recommendation || {};
     const decision = report.pricing_decision || {};
     const lookup = report.vehicle_details_lookup || {};
     const repairFound = findings.some(f => f.repair_cost_inr != null);
-    const lookupUnavailable = ['unavailable', 'failed'].includes(lookup.status) || lookup.error_code;
+    const lkState = deriveLookupState(workflow, report.assessment?.registration_number);
+    const lookupUnavailable = lkState.state === 'failed_provider_unavailable' || lkState.state === 'skipped_no_candidate';
     const valuationWithheld = decision.pricing_eligible !== true;
 
     const summary = node('section', 'report-card summary-card');
@@ -1948,7 +2391,453 @@
     return summary;
   }
 
+  // ---- Indicative Repair Estimate (M-B.18) ----
+  // Additive report_data.indicative_repair_estimate field. Rendered as a
+  // dedicated report card kept separate from resale valuation, ML valuation,
+  // damage severity and condition assessment. Handles the three estimator
+  // states (available/partial/unavailable) and never shows unavailable as ₹0.
+
+  const ESTIMATE_REASON_CODES = new Set([
+    'unknown_damage_category', 'insufficient_severity_evidence', 'severe_damage',
+    'component_identity_missing', 'repair_vs_replacement_unset', 'vehicle_unknown',
+    'no_applicable_price_reference', 'labour_unavailable_no_evidence_no_assumption',
+    'tax_unavailable_no_tax_configuration', 'other_charges_not_estimated_no_evidence',
+    'parts_cost_from_eligible_evidence',
+  ]);
+
+  function estimateRange(raw) {
+    if (!Array.isArray(raw) || raw.length !== 2) return null;
+    const low = Number(raw[0]);
+    const high = Number(raw[1]);
+    if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
+    return [low, high];
+  }
+
+  function estimateRangeLabel(range) {
+    return range ? `${money(range[0])} – ${money(range[1])}` : '';
+  }
+
+  function estimateStatusLabel(status) {
+    if (status === 'available') return ['Complete range', ''];
+    if (status === 'partial') return ['Partial range', 'warn'];
+    return ['Unavailable', 'muted'];
+  }
+
+  function renderIndicativeEstimateItem(estimate, index) {
+    const item = node('div', 'estimate-item');
+    const basis = (estimate && typeof estimate === 'object' && estimate.damage_basis) || {};
+    const component = basis.component;
+    const status = String(estimate?.estimate_status || 'unavailable');
+    const [statusLabel, statusTone] = estimateStatusLabel(status);
+
+    const subHead = node('div', 'estimate-item-heading');
+    subHead.append(node('strong', '', component ? String(component).replace(/_/g, ' ') : `Repair area ${index + 1}`));
+    const badge = node('span', 'result-status', statusLabel);
+    if (statusTone) badge.dataset.tone = statusTone;
+    subHead.append(badge);
+    item.append(subHead);
+
+    if (status === 'unavailable') {
+      const reasons = Array.isArray(estimate?.limitations) ? estimate.limitations : [];
+      const prose = reasons
+        .filter(text => !ESTIMATE_REASON_CODES.has(String(text).trim()))
+        .join(' ')
+        .trim();
+      item.append(node('p', 'quiet-copy', prose || 'A defensible indicative estimate could not be produced for this damage finding.'));
+      if (estimate?.requires_professional_inspection) {
+        item.append(node('p', 'inspection-warn', 'Professional inspection is required for this severe or structural damage.'));
+      }
+      item.append(node('p', 'estimate-disclaimer', 'No cost figure is estimated for this finding. This is not a ₹0 result.'));
+      return item;
+    }
+
+    const totalRange = estimateRange(estimate?.total_cost_range);
+    if (totalRange) {
+      const total = node('div', 'estimate-total' + (estimate?.total_complete ? ' complete' : ' partial'));
+      total.append(node('span', '', 'Estimated total'));
+      total.append(node('strong', '', estimateRangeLabel(totalRange)));
+      item.append(total);
+    }
+
+    const breakdown = node('div', 'estimate-breakdown');
+    [
+      ['Parts', estimate?.parts_cost_range, 'evidence'],
+      ['Labour', estimate?.labour_cost_range, null],
+      ['Taxes', estimate?.tax_range, null],
+      ['Other charges', estimate?.other_charges_range, null],
+    ].forEach(([label, rawRange, tone]) => {
+      const range = estimateRange(rawRange);
+      const row = node('div', 'estimate-row');
+      row.append(node('span', 'estimate-row-label', label));
+      if (range) {
+        row.append(node('strong', 'estimate-row-value' + (tone ? ` ${tone}` : ''), estimateRangeLabel(range)));
+      } else {
+        row.append(node('span', 'estimate-row-missing', 'Not estimated'));
+      }
+      breakdown.append(row);
+    });
+    item.append(breakdown);
+
+    const assumptions = Array.isArray(estimate?.assumptions) ? estimate.assumptions : [];
+    if (assumptions.length) {
+      const list = node('ul', 'estimate-note-list');
+      assumptions.forEach(text => {
+        list.append(node('li', /Provisional/.test(text) ? 'estimate-provisional' : '', text));
+      });
+      item.append(list);
+    }
+
+    const limitations = (Array.isArray(estimate?.limitations) ? estimate.limitations : [])
+      .filter(text => !ESTIMATE_REASON_CODES.has(String(text).trim()));
+    if (limitations.length) {
+      const list = node('ul', 'estimate-note-list');
+      limitations.slice(0, 6).forEach(text => list.append(node('li', '', text)));
+      item.append(list);
+    }
+
+    const refs = Array.isArray(estimate?.evidence_references) ? estimate.evidence_references : [];
+    if (refs.length) {
+      item.append(node('p', 'quiet-copy', 'Evidence references: ' + refs.join(' · ')));
+    }
+
+    if (estimate?.requires_professional_inspection) {
+      item.append(node('p', 'inspection-warn', 'Professional inspection is recommended for this finding.'));
+    }
+
+    const confidence = String(estimate?.confidence_label || 'unavailable');
+    item.append(node('p', 'quiet-copy', `Confidence: ${confidence} (deterministic model label; not validated market accuracy).`));
+    item.append(node('p', 'estimate-disclaimer', 'Indicative estimate based on assumptions and eligible evidence. It is not a quotation, a confirmed workshop price, or a verified installed repair cost.'));
+    return item;
+  }
+
+  function renderRealIndicativeEstimate(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const estimates = report.indicative_repair_estimate;
+    const demo = report.price_perspective?.demo_repair_allowance;
+
+    // Consolidated demo presentation: when no evidence-backed component estimate
+    // exists (all estimates are unavailable), show ONE indicative demo repair
+    // allowance section instead of repeating per-finding unavailable cards.
+    if (Array.isArray(estimates) && estimates.length
+        && estimates.every(e => e?.estimate_status === 'unavailable')
+        && demo) {
+      return renderDemoRepairAllowance(workflow);
+    }
+
+    if (!Array.isArray(estimates) || !estimates.length) return null;
+
+    const card = node('section', 'report-card estimate-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '10'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Indicative repair estimate'));
+    titleBlock.append(node('p', '', 'Assumption-based range · not a workshop quote'));
+    const anyComplete = estimates.some(e => e?.estimate_status === 'available');
+    const anyPartial = estimates.some(e => e?.estimate_status === 'partial');
+    let statusText = 'Unavailable';
+    let tone = 'muted';
+    if (anyComplete && !anyPartial && estimates.every(e => e?.estimate_status === 'available')) {
+      statusText = 'Complete';
+      tone = '';
+    } else if (anyComplete || anyPartial) {
+      statusText = 'Partial';
+      tone = 'warn';
+    }
+    const badge = node('span', 'result-status', statusText);
+    if (tone) badge.dataset.tone = tone;
+    head.append(badge);
+    card.append(head);
+
+    const body = node('div', 'card-content');
+    estimates.forEach((estimate, index) => {
+      if (!estimate || typeof estimate !== 'object') return;
+      body.append(renderIndicativeEstimateItem(estimate, index));
+    });
+    if (!body.childElementCount) return null;
+    card.append(body);
+    return card;
+  }
+
+  function renderDemoRepairAllowance(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const demo = report.price_perspective?.demo_repair_allowance;
+    if (!demo || typeof demo !== 'object') return null;
+    const card = node('section', 'report-card estimate-card demo-estimate-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '10'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Indicative demo repair allowance'));
+    titleBlock.append(node('p', '', 'Rule-based demo estimate · not a workshop quote'));
+    head.append(titleBlock);
+    card.append(head);
+    const body = node('div', 'card-content');
+
+    if (demo.status === 'available') {
+      const total = node('div', 'estimate-total complete');
+      total.append(node('span', '', 'Indicative repair allowance'));
+      total.append(node('strong', '', demo.range_text || '₹10,000–₹50,000'));
+      body.append(total);
+      if (Array.isArray(demo.contributed_findings) && demo.contributed_findings.length) {
+        const list = node('ul', 'estimate-note-list');
+        list.append(node('li', '', 'Detected findings that contributed: ' + demo.contributed_findings.join(', ')));
+        body.append(list);
+      }
+      if (demo.explanation) body.append(node('p', 'quiet-copy', demo.explanation));
+      if (demo.warning) body.append(node('p', 'estimate-disclaimer', demo.warning));
+    } else if (demo.status === 'unavailable') {
+      body.append(node('p', 'inspection-warn', 'Unavailable — professional inspection required.'));
+      body.append(node('p', 'quiet-copy', demo.explanation || 'Severe or structural damage cannot be demo-priced.'));
+      body.append(node('p', 'estimate-disclaimer', 'No demo amount is estimated for this finding. This is not a ₹0 result.'));
+    } else {
+      body.append(node('p', 'quiet-copy', demo.explanation || 'No indicative repair allowance is computed.'));
+    }
+    card.append(body);
+    return card;
+  }
+
+  // Single canonical source of per-image damage results. The assessment summary,
+  // condition review, damage-results gallery and risk indicators all derive
+  // their per-image findings from this map so they cannot diverge. It preserves
+  // unavailable/failed detection states and never treats an unavailable
+  // detection as "no damage".
+  function canonicalPerImageDamage(report) {
+    const images = Array.isArray(report.images) ? report.images : [];
+    const flatFindings = Array.isArray(report.damage_findings) ? report.damage_findings : [];
+    const imageResults = Array.isArray(report.stages?.damage_detection?.image_results)
+      ? report.stages.damage_detection.image_results : [];
+    const map = {};
+    images.forEach(image => {
+      map[image.id] = {
+        id: image.id, image,
+        findings: [],
+        outcome: image.inspection_outcome || image.damage_inspection_status || 'unavailable',
+        status: image.damage_inspection_status || image.inspection_outcome || 'unavailable',
+        category: image.condition_category || null,
+      };
+    });
+    flatFindings.forEach(f => {
+      const id = f.image_id;
+      if (!id) return;
+      if (!map[id]) map[id] = { id, image: { id }, findings: [], outcome: 'completed_with_findings', status: 'completed_with_findings', category: null };
+      map[id].findings.push(f);
+    });
+    imageResults.forEach(r => {
+      const id = r.image_id;
+      if (!id) return;
+      if (!map[id]) map[id] = { id, image: { id }, findings: [], outcome: 'unavailable', status: 'unavailable', category: null };
+      map[id].outcome = r.inspection_outcome || r.status || map[id].outcome;
+      map[id].status = r.status || r.inspection_outcome || map[id].status;
+      if (r.category) map[id].category = r.category;
+      if (!map[id].findings.length && Array.isArray(r.findings) && r.findings.length) {
+        map[id].findings = r.findings;
+      }
+    });
+    return map;
+  }
+
+  function renderRealConditionReview(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const damageMap = canonicalPerImageDamage(report);
+    const imageRecords = Array.isArray(report.images) ? report.images : [];
+    const ids = imageRecords.map(image => image.id);
+    const seen = new Set(ids);
+    Object.keys(damageMap).forEach(id => { if (!seen.has(id)) ids.push(id); });
+    const entries = ids.map(id => damageMap[id]).filter(Boolean);
+    const hasAnyFinding = entries.some(entry => entry.findings.length);
+    const allClean = entries.length > 0 && !hasAnyFinding
+      && entries.every(entry => ['completed_no_findings', 'completed', 'available'].includes(entry.outcome));
+    const card = node('section', 'report-card condition-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '02'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Condition review'));
+    titleBlock.append(node('p', '', 'Visible findings returned from your photos'));
+    head.append(titleBlock);
+    card.append(head);
+    const body = node('div', 'card-content');
+    if (!entries.length) {
+      body.append(node('p', 'quiet-copy', 'No uploaded image evidence is available for this review.'));
+      card.append(body);
+      return card;
+    }
+    if (allClean) {
+      body.append(node('p', 'quiet-copy', 'No damage was detected in the uploaded photos.'));
+      card.append(body);
+      return card;
+    }
+    const list = node('div', 'condition-image-list');
+    entries.forEach(entry => {
+      const image = entry.image;
+      const imageFindings = entry.findings;
+      const outcome = entry.outcome;
+      const item = node('article', 'condition-image-card');
+      item.dataset.imageId = entry.id;
+      const heading = node('div', 'condition-image-heading');
+      heading.append(node('h4', '', image.original_filename || 'Submitted photo'));
+      const status = node('span', 'condition-outcome', 'Inspection unavailable');
+      if (outcome === 'completed_with_findings') {
+        status.textContent = imageFindings.length ? 'Damage detected' : 'Findings recorded';
+        status.dataset.tone = 'warn';
+      } else if (outcome === 'completed_no_findings') {
+        status.textContent = 'No visible damage detected';
+      } else if (outcome === 'inference_failed' || outcome === 'failed') {
+        status.textContent = 'Inspection failed';
+        status.dataset.tone = 'warn';
+      } else if (outcome === 'completed' || outcome === 'available') {
+        status.textContent = imageFindings.length ? 'Damage detected' : 'No visible damage detected';
+      }
+      item.append(heading, status);
+      if (imageFindings.length) {
+        const notes = node('ul', 'finding-note-list');
+        imageFindings.forEach(f => notes.append(node('li', '', `${f.damage_type || f.component || 'Finding'} — confidence ${Math.round((f.confidence || 0) * 100)}%`)));
+        item.append(notes);
+      } else if (outcome === 'completed_no_findings' || outcome === 'completed') {
+        item.append(node('p', 'quiet-copy', 'This completed visual scan does not establish mechanical or hidden structural condition.'));
+      } else if (outcome === 'inference_failed' || outcome === 'failed') {
+        item.append(node('p', 'inspection-warn', 'Inference failed for this image; it was not counted as damage-free.'));
+      }
+      list.append(item);
+    });
+    card.append(list);
+    card.append(body);
+    return card;
+  }
+
+  function renderRealWhatToConsider(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const recommendation = report.buyer_recommendation || {};
+    const limitations = Array.isArray(report.price_perspective?.limitations) ? report.price_perspective.limitations : [];
+    const notes = [
+      'Inspect the vehicle in person and confirm all documents against originals.',
+      'Arrange an independent pre-purchase mechanical inspection before committing.',
+      'Model price estimates are research outputs, not a verified market value.',
+    ];
+    const card = node('section', 'report-card consider-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '04'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'What to consider'));
+    titleBlock.append(node('p', '', 'Points to weigh before purchase'));
+    head.append(titleBlock);
+    card.append(head);
+    const body = node('div', 'card-content');
+    const list = node('ul', 'consider-list');
+    notes.forEach(n => list.append(node('li', '', n)));
+    limitations.forEach(lim => list.append(node('li', '', String(lim))));
+    body.append(list);
+    card.append(body);
+    return card;
+  }
+
+  function renderRealFinalPricePerspective(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const pp = report.price_perspective;
+    if (!pp || typeof pp !== 'object') return null;
+    const card = node('section', 'report-card final-price-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '11'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Final price perspective'));
+    titleBlock.append(node('p', '', 'Indicative buyer-facing estimate'));
+    head.append(titleBlock);
+    card.append(head);
+    const body = node('div', 'card-content');
+    if (Array.isArray(pp.final_indicative_range_inr) && pp.final_indicative_range_inr.length === 2) {
+      const highlight = node('div', 'price-highlight');
+      highlight.append(node('small', '', 'FINAL INDICATIVE RANGE · INR'));
+      highlight.append(node('strong', '', `${money(pp.final_indicative_range_inr[0])} – ${money(pp.final_indicative_range_inr[1])}`));
+      body.append(highlight);
+    }
+    if (pp.buyer_facing_estimate_inr) {
+      const mid = node('div', 'estimate-total complete');
+      mid.append(node('span', '', 'Indicative buyer-facing estimate'));
+      mid.append(node('strong', '', money(pp.buyer_facing_estimate_inr)));
+      body.append(mid);
+    }
+    body.append(node('p', 'price-disclaimer', 'This is a preliminary, indicative estimate, not a verified market value or a professional appraisal.'));
+    if (pp.final_indicative_range_label) body.append(node('p', 'quiet-copy', pp.final_indicative_range_label));
+    card.append(body);
+    return card;
+  }
+
+  function renderPricePerspective(workflow) {
+    const report = workflow?.stages?.report?.result?.report_data || {};
+    const pp = report.price_perspective;
+    if (!pp || typeof pp !== 'object') return null;
+    const card = node('section', 'report-card price-perspective-card');
+    const head = node('div', 'report-card-heading');
+    head.append(node('span', 'report-index', '03'));
+    const titleBlock = node('div');
+    titleBlock.append(node('h3', '', 'Price perspective'));
+    titleBlock.append(node('p', '', 'Buyer-facing view of asking, model and repair-adjusted prices'));
+    head.append(titleBlock);
+    card.append(head);
+    const body = node('div', 'card-content');
+
+    const row = (label, value, tone) => {
+      const r = node('div', 'estimate-row');
+      r.append(node('span', 'estimate-row-label', label));
+      if (value) r.append(node('strong', 'estimate-row-value' + (tone ? ' ' + tone : ''), value));
+      else r.append(node('span', 'estimate-row-missing', 'Unavailable'));
+      body.append(r);
+    };
+
+    row("Seller's asking price", pp.seller_asking_price_inr ? money(pp.seller_asking_price_inr) : null);
+    row('Model-estimated vehicle price', pp.model_estimated_price_inr ? money(pp.model_estimated_price_inr) : null);
+    row('Indicative repair allowance',
+        pp.demo_repair_allowance?.status === 'available' ? pp.demo_repair_allowance.range_text : null);
+    row('Repair-adjusted asking price',
+        pp.repair_adjusted_asking_price_inr ? money(pp.repair_adjusted_asking_price_inr) : null);
+
+    if (Array.isArray(pp.final_indicative_range_inr) && pp.final_indicative_range_inr.length === 2) {
+      const finalRange = node('div', 'price-highlight');
+      finalRange.append(node('small', '', 'FINAL INDICATIVE RANGE · INR'));
+      finalRange.append(node('strong', '', `${money(pp.final_indicative_range_inr[0])} – ${money(pp.final_indicative_range_inr[1])}`));
+      body.append(finalRange);
+    }
+    if (pp.reference_price_inr) {
+      body.append(node('p', 'quiet-copy',
+        `Reference price (average of repair-adjusted asking price and model estimate): ${money(pp.reference_price_inr)}.`));
+    }
+    if (pp.final_indicative_range_label) {
+      body.append(node('p', 'price-disclaimer', pp.final_indicative_range_label));
+    }
+    if (Array.isArray(pp.limitations) && pp.limitations.length) {
+      pp.limitations.forEach(t => body.append(node('p', 'quiet-copy', t)));
+    }
+    card.append(body);
+    return card;
+  }
+
+  // The AI narrative must appear after all numbered sections but before the
+  // report footer. It is created early (during renderMarket); because the extras
+  // shell is inserted later, explicitly re-anchor it after the sections.
+  function placeNarrativeLast() {
+    const shellEl = $('report-shell');
+    if (!shellEl) return;
+    const narrative = shellEl.querySelector('section.llm-narrative');
+    if (!narrative) return;
+    const footnote = shellEl.querySelector('.report-footnote');
+    if (footnote) footnote.insertAdjacentElement('beforebegin', narrative);
+    else shellEl.append(narrative);
+  }
+
+  function persistentChild(id) {
+    let el = document.getElementById(id);
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = id;
+    const foot = document.querySelector('.report-footnote');
+    if (foot) foot.insertAdjacentElement('beforebegin', el);
+    else {
+      const shell = $('report-shell');
+      if (shell) shell.append(el);
+    }
+    return el;
+  }
+
   function renderRealPremium(workflow) {
+    enterRealRenderMode();
     const identity = renderRealIdentityCard(workflow);
     const summary = renderRealAssessmentSummary(workflow);
     const overview = $('report-overview');
@@ -1964,13 +2853,37 @@
     }
     const shell = realExtrasShell();
     shell.replaceChildren();
-    [renderRealPhotoGallery, renderRealValuationComparison, renderRealRiskIndicators, renderRealBuySummary].forEach(renderFn => {
+    // Canonical real-report section order.
+    // 01 Vehicle details (identity card), 02 Condition review, 03 Price
+    // perspective, 04 What to consider, 05 Damage results, 06 Submitted
+    // photos, 07 Valuation comparison, 08 Risk indicators, 09 Buy
+    // recommendation & disclaimers, 10 Indicative demo repair allowance,
+    // 11 Final price perspective. The AI narrative is appended last, after
+    // the shell.
+    [renderRealConditionReview, renderPricePerspective, renderRealWhatToConsider, renderRealDamageResultsGallery, renderRealPhotoGallery, renderRealValuationComparison, renderRealRiskIndicators, renderRealBuySummary, renderRealIndicativeEstimate, renderRealFinalPricePerspective].forEach(renderFn => {
       const section = renderFn(workflow);
       if (section) shell.append(section);
     });
+    // The real report owns sections 02–11 (built above); drop the static grid's
+    // duplicate 02/03/04 cards so each numbered section renders exactly once.
+    // Keep the pricing editor in a persistent container outside the extras shell
+    // so it survives re-renders (the shell is wiped by replaceChildren above).
+    const pricingPrompt = $('pricing-details-prompt');
+    if (pricingPrompt) {
+      persistentChild('report-pricing-editor').append(pricingPrompt);
+    }
+    // Drop the static grid's duplicate 02/03/04 cards so each numbered section
+    // renders exactly once from the canonical sources built above. Scope the
+    // removal strictly to the static .report-grid: the canonical sections are
+    // appended into the extras shell (outside the grid), and section 02 reuses
+    // the condition-card class, so a broad #report-shell selector would also
+    // delete the canonical condition card.
+    document.querySelectorAll('.report-grid .condition-card, .report-grid .valuation-card, .report-grid .recommendation-card').forEach(card => card.remove());
+    placeNarrativeLast();
   }
 
-  function loadSampleReport() {
+  function loadSampleReport(sequence) {
+    if (sequence !== routeLoadSequence) return;
     sampleReportActive = true;
     assessmentId = null;
     imageIds = [];
@@ -2011,6 +2924,8 @@
       latestWorkflow = workflowFromReport(savedReport);
       workflowAssessmentId = id;
       imageIds = (savedReport.report_data?.images || []).map(image => image.id);
+      selectedImageId = null;
+      Object.keys(ocrResultsByImage).forEach(key => delete ocrResultsByImage[key]);
       pricingVehicle = null;
       renderMarket(latestWorkflow);
       renderRealPremium(latestWorkflow);
@@ -2048,7 +2963,7 @@
     }));
   }
 
-  async function resumeInspection(id, sequence, justUploadedImageIds = null, vehicle = null, registrationPrefill = '') {
+  async function resumeInspection(id, sequence, justUploadedImageIds = null, vehicle = null, registrationPrefill = '', ocrImageId = null) {
     assessmentId = id;
     showOverlay('Getting your review ready');
     let manualRegistrationAlreadySaved = false;
@@ -2082,6 +2997,12 @@
       }
       updateOverlay('Taking a closer look at your photos');
       const workflowPayload = { image_ids: imageIds };
+      // Carry the upload-time OCR selection into the workflow so OCR runs
+      // automatically on the designated image instead of asking the user to
+      // pick a photo again from the report.
+      if (ocrImageId && imageIds.includes(ocrImageId)) {
+        workflowPayload.ocr_image_id = ocrImageId;
+      }
       const vehicleDetails = vehicle || pricingVehicle;
       if (vehicleDetails && Object.keys(vehicleDetails).length) {
         workflowPayload.vehicle = vehicleDetails;
@@ -2103,6 +3024,16 @@
               ? 'OCR detected this number, but it is not confirmed. Please verify and correct before continuing.'
               : '',
           );
+        }
+        return;
+      }
+      // OCR produced no usable registration candidate (no readable plate text).
+      // Prompt for manual entry so the inspection can still continue through a
+      // documented registration path instead of silently skipping identity.
+      if (!manualRegistrationAlreadySaved && workflowLacksUsableRegistration(workflow)) {
+        await closeOverlay();
+        if (sequence === routeLoadSequence) {
+          showRegistrationDialog(registrationPrefill);
         }
         return;
       }
@@ -2145,11 +3076,12 @@
         options.imageIds || null,
         options.vehicle || null,
         options.registrationPrefill || '',
+        options.ocrImageId || null,
       );
       return;
     }
     if (route.sample) {
-      loadSampleReport();
+      loadSampleReport(sequence);
       return;
     }
     if (route.page === 'report') {
@@ -2418,6 +3350,15 @@
 
   registrationDialog.addEventListener('cancel', event => event.preventDefault());
 
+  $('registration-skip')?.addEventListener('click', async () => {
+    if (registrationSubmissionInProgress) return;
+    registrationDialog.close();
+    document.body.classList.remove('modal-open');
+    const id = assessmentId;
+    const sequence = routeLoadSequence;
+    if (sequence === routeLoadSequence) await navigate(`/report/${encodeURIComponent(id)}`);
+  });
+
   registrationForm.addEventListener('submit', async event => {
     event.preventDefault();
     if (registrationSubmissionInProgress) return;
@@ -2650,6 +3591,7 @@
       assessmentId = assessment.id;
 
       const uploaded = [];
+      let ocrSelectionIndex = -1;
       for (let i = 0; i < photos.length; i += 1) {
         updateOverlay(`Adding photo ${i + 1} of ${photos.length}`);
         const selectedCategory = photoCategories[i] || '';
@@ -2662,10 +3604,18 @@
         }
         uploaded.push(image);
         uploadCount += 1;
+        // Reuse the upload-time selection as the OCR target: the photo the
+        // user tagged as a registration plate, otherwise the first uploaded
+        // image. This avoids asking the user to re-select a photo later.
+        if (ocrSelectionIndex === -1 && (selectedCategory === 'registration_plate' || (ocrSelectionIndex === -1 && i === 0 && selectedCategory !== 'document'))) {
+          ocrSelectionIndex = i;
+        }
       }
       imageIds = uploaded.map(image => image.id);
+      autoOcrImageId = ocrSelectionIndex >= 0 ? uploaded[ocrSelectionIndex].id : (imageIds.length ? imageIds[0] : null);
       await navigate(`/inspection/${encodeURIComponent(assessmentId)}`, {
         imageIds,
+        ocrImageId: autoOcrImageId,
         vehicle: pricingVehicle,
         registrationPrefill: registration,
       });

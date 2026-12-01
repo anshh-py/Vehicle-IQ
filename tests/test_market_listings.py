@@ -22,7 +22,7 @@ def db_session():
 
 
 VALID_CSV = """source_name,source_url,make,model,manufacturing_year,asking_price_inr,city,state,source_listing_id,fuel_type,transmission,odometer_km,seller_type,listed_at,collected_at
-example_market,https://example.com/listing/1,Maruti Suzuki,Swift,2021,600000,Jaipur,Rajasthan,L1,petrol,manual,40000,dealer,2026-10-29T00:00:00+00:00,2026-10-30T00:00:00+00:00
+example_market,https://example.com/listing/1,Maruti Suzuki,Swift,2021,600000,Jaipur,Rajasthan,L1,petrol,manual,40000,dealer,2026-11-28T00:00:00+00:00,2026-11-29T00:00:00+00:00
 """
 
 
@@ -62,8 +62,8 @@ def test_json_import(db_session):
         "manufacturing_year": 2021,
         "asking_price_inr": "610000.00",
         "city": "Jaipur",
-        "listed_at": "2026-10-29T00:00:00+00:00",
-        "collected_at": "2026-10-30T00:00:00+00:00",
+        "listed_at": "2026-11-28T00:00:00+00:00",
+        "collected_at": "2026-11-29T00:00:00+00:00",
     }]
     summary = import_market_listings_from_json(db_session, payload)
     assert summary.created == 1
@@ -84,7 +84,7 @@ def test_matching_returns_unavailable_for_insufficient_data(db_session):
 def test_matching_available_with_enough_listings(db_session):
     rows = []
     for i in range(6):
-        rows.append(f"example_market,https://example.com/listing/{i+10},Maruti Suzuki,Swift,2021,{600000+i*10000},Jaipur,Rajasthan,L{i+10},petrol,manual,40000,dealer,2026-10-29T00:00:00+00:00,2026-10-30T00:00:00+00:00")
+        rows.append(f"example_market,https://example.com/listing/{i+10},Maruti Suzuki,Swift,2021,{600000+i*10000},Jaipur,Rajasthan,L{i+10},petrol,manual,40000,dealer,2026-11-28T00:00:00+00:00,2026-11-29T00:00:00+00:00")
     csv_text = "source_name,source_url,make,model,manufacturing_year,asking_price_inr,city,state,source_listing_id,fuel_type,transmission,odometer_km,seller_type,listed_at,collected_at\n" + "\n".join(rows)
     import_market_listings_from_csv(db_session, csv_text)
     from app.market.repository import MarketListingRepository
@@ -352,3 +352,86 @@ def test_tukey_not_applied_with_six_raw_candidates():
     result = calculate_market_comparables(listings, criteria, valuation_date=now)
     assert "price_outlier" not in result.rejected_counts
     assert result.evidence_count == 6
+
+
+# ---------------------------------------------------------------------------
+# Subject-price comparability gate (task 5): a reference price is supplied and
+# listings farther than ₹1,00,000 from it are excluded from comparables. All
+# tests pass an explicit valuation_date so they are independent of the clock.
+# ---------------------------------------------------------------------------
+
+from decimal import Decimal  # noqa: E402
+
+
+def test_price_spread_filter_exactly_lakh_boundary_included():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    listings = [_listing(price=600000, source_id=f"L{i}") for i in range(6)]
+    criteria = MarketVehicleCriteria(make="Maruti Suzuki", model="Swift", year=2021, mileage_km=40000, location="Jaipur")
+    result = calculate_market_comparables(
+        listings, criteria, valuation_date=now, reference_price_inr=Decimal("500000")
+    )
+    # |600000 - 500000| == 100000 -> included (exact boundary).
+    assert result.status == "available"
+    assert result.evidence_count == 6
+    assert "price_spread_outlier" not in result.rejected_counts
+
+
+def test_price_spread_filter_just_over_lakh_excluded():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    listings = [_listing(price=600001, source_id=f"L{i}") for i in range(6)]
+    criteria = MarketVehicleCriteria(make="Maruti Suzuki", model="Swift", year=2021, mileage_km=40000, location="Jaipur")
+    result = calculate_market_comparables(
+        listings, criteria, valuation_date=now, reference_price_inr=Decimal("500000")
+    )
+    # |600001 - 500000| == 100001 > 100000 -> excluded.
+    assert result.status == "unavailable"
+    assert result.rejected_counts.get("price_spread_outlier") == 6
+
+
+def test_price_spread_filter_mixed_lower_and_boundary_included():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    prices = [480000, 500000, 550000, 600000, 610000, 700000]
+    listings = [_listing(price=p, source_id=f"L{i}") for i, p in enumerate(prices)]
+    criteria = MarketVehicleCriteria(make="Maruti Suzuki", model="Swift", year=2021, mileage_km=40000, location="Jaipur")
+    result = calculate_market_comparables(
+        listings, criteria, valuation_date=now, reference_price_inr=Decimal("600000")
+    )
+    # Within spread (<=100000 of 600000): 500000, 550000, 600000, 610000, 700000.
+    # Excluded as too far: 480000 (diff 120000).
+    assert result.rejected_counts.get("price_spread_outlier") == 1
+    assert result.evidence_count == 5
+
+
+def test_price_spread_filter_no_reference_applies_no_gate():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    prices = [300000, 500000, 600000, 610000, 900000, 1000000]
+    listings = [_listing(price=p, source_id=f"L{i}") for i, p in enumerate(prices)]
+    criteria = MarketVehicleCriteria(make="Maruti Suzuki", model="Swift", year=2021, mileage_km=40000, location="Jaipur")
+    result = calculate_market_comparables(
+        listings, criteria, valuation_date=now, reference_price_inr=None
+    )
+    # Without a subject reference price the spread gate does not run.
+    assert "price_spread_outlier" not in result.rejected_counts
+
+
+def test_price_spread_filter_missing_listing_price_never_candidate():
+    now = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    raw = [
+        {
+            "source_name": "example_market",
+            "source_url": "https://example.com/listing/L0",
+            "make": "Maruti Suzuki",
+            "model": "Swift",
+            "year": 2021,
+            # missing advertised_price_inr -> rejected as malformed before any
+            # spread filtering can apply.
+            "retrieved_at": now.isoformat(),
+        }
+    ]
+    criteria = MarketVehicleCriteria(make="Maruti Suzuki", model="Swift", year=2021, mileage_km=40000, location="Jaipur")
+    result = calculate_market_comparables(
+        raw, criteria, valuation_date=now, reference_price_inr=Decimal("600000")
+    )
+    assert result.rejected_counts.get("malformed_listing") == 1
+    assert result.evidence_count == 0
+    assert result.status == "unavailable"

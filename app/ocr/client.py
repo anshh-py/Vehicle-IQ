@@ -139,9 +139,15 @@ class PaddleOCRLocalClient:
             ("en_PP-OCRv5_mobile_rec", Path(recognition_model_dir).expanduser().resolve()),
         ):
             status = cls.model_dir_status(model_dir)
+            # PaddleX loads the inference program from ``inference.pdmodel``.
+            # The program file is reported separately from the config/weights
+            # because a directory can pass the basic readiness check while
+            # still being unloadable when the program file is absent.
+            has_program_file = (model_dir / "inference.pdmodel").is_file()
             logger.info(
                 "PaddleOCR model asset status (model=%s, directory=%s, directory_exists=%s, "
-                "inference_yml=%s, inference_pdiparams=%s, inference_json_or_pdmodel=%s, ready=%s).",
+                "inference_yml=%s, inference_pdiparams=%s, inference_json_or_pdmodel=%s, ready=%s, "
+                "inference_pdmodel=%s).",
                 model_name,
                 model_dir,
                 status["directory_exists"],
@@ -149,6 +155,7 @@ class PaddleOCRLocalClient:
                 status["inference.pdiparams"],
                 status["inference_config_exists"],
                 status["ready"],
+                has_program_file,
             )
 
     def recognize(self, content: bytes, filename: str, content_type: str) -> OCRRecognition:
@@ -218,13 +225,22 @@ class PaddleOCRLocalClient:
             try:
                 model = self._create_model()
             except Exception as exc:
+                # Surface the configured model-directory state so operators can
+                # identify a missing/incomplete asset (e.g. a missing
+                # inference.pdmodel program file) without leaking the upstream
+                # exception message.
+                self.log_model_asset_status(
+                    self.detection_model_dir, self.recognition_model_dir
+                )
                 logger.error(
                     "Local PaddleOCR model initialization failed (exception_class=%s).",
                     type(exc).__name__,
                 )
+                # Preserve the original exception as the cause so the root
+                # failure is retained for diagnostics instead of being discarded.
                 raise OCRServiceUnavailable(
                     f"Local PaddleOCR model initialization failed ({type(exc).__name__})."
-                ) from None
+                ) from exc
             entry = _PaddleModelEntry(model=model, inference_lock=threading.Lock())
             self._model_cache[key] = entry
             return entry

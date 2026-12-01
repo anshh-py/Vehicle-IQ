@@ -31,9 +31,21 @@ from app.schemas.vehicle_services import ChallanDetails, ChallanRecord, FastagDe
 from app.vehicle_lookup.provider import VehicleLookupUnavailable
 
 
+_png_seed = [0]
+
+
 def png_bytes() -> bytes:
+    # Each call returns distinct bytes so multi-photo assessments create distinct
+    # UploadedImage rows (the idempotent upload dedups identical content into the
+    # same image id, which would otherwise collapse image_ids into duplicates).
+    _png_seed[0] += 1
+    seed = _png_seed[0]
     output = BytesIO()
-    Image.new("RGB", (32, 24), color=(180, 180, 180)).save(output, format="PNG")
+    Image.new(
+        "RGB",
+        (32, 24),
+        color=(seed * 7 % 256, seed * 13 % 256, seed * 29 % 256),
+    ).save(output, format="PNG")
     return output.getvalue()
 
 
@@ -295,7 +307,7 @@ def test_workflow_runs_gradio_ocr_from_uploaded_image_storage(workflow_client, m
 
     response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
-        json={"image_ids": image_ids},
+        json={"image_ids": image_ids, "ocr_image_id": image_ids[0]},
     )
 
     assert response.status_code == 200
@@ -397,7 +409,7 @@ def test_without_manual_registration_ocr_extracts_leading_noise_and_looks_up_pla
     # user explicitly confirms the registration number.
     response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
-        json={"image_ids": image_ids},
+        json={"image_ids": image_ids, "ocr_image_id": image_ids[0]},
     )
 
     assert response.status_code == 200
@@ -493,7 +505,7 @@ def test_manual_registration_fallback_continues_after_unreadable_ocr_and_persist
 
     first = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
-        json={"image_ids": image_ids},
+        json={"image_ids": image_ids, "ocr_image_id": image_ids[0]},
     )
     assert first.status_code == 200
     assert first.json()["stages"]["ocr"]["status"] == "available"
@@ -609,7 +621,7 @@ def test_low_confidence_registration_requires_manual_correction_before_lookup(
 
     response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
-        json={"image_ids": image_ids},
+        json={"image_ids": image_ids, "ocr_image_id": image_ids[0]},
     )
 
     assert response.status_code == 200
@@ -948,8 +960,8 @@ def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workfl
             return OCRRecognition("RJ45CA1879", 0.98)
 
     app.dependency_overrides[get_ocr_client] = lambda: IntermittentOCR()
-    # First run: one OCR call fails and the other completes with a candidate; the
-    # successful stages (damage, report) are preserved even though OCR is partial.
+    # OCR auto-runs independently on every uploaded photo: the photo whose OCR
+    # fails must not prevent the remaining photo from being processed.
     response = client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
         json={"image_ids": image_ids, "vehicle": _price_vehicle_payload()},
@@ -958,15 +970,19 @@ def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workfl
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "partial"
-    assert body["stages"]["ocr"]["status"] == "partial"
-    assert len(body["stages"]["ocr"]["result"]) == 1
-    assert body["stages"]["ocr"]["errors"][0]["code"] == "provider_unavailable"
+    ocr_stage = body["stages"]["ocr"]
+    assert ocr_stage["status"] == "partial"
+    # The failed photo produced no result; the other photo completed normally.
+    assert len(ocr_stage["result"]) == 1
+    assert ocr_stage["result"][0]["text"] == "RJ45CA1879"
+    assert ocr_stage["result"][0]["status"] == "completed"
+    assert [error["code"] for error in ocr_stage["errors"]] == ["provider_unavailable"]
     assert body["stages"]["damage_detection"]["status"] == "completed_with_findings"
     assert body["stages"]["report"]["status"] == "available"
     report_data = body["stages"]["report"]["result"]["report_data"]
     assert report_data["stages"]["ocr"]["status"] == "partial"
     assert report_data["stages"]["ocr"]["result_count"] == 1
-    assert {item["status"] for item in report_data["ocr_results"]} == {"completed", "unavailable"}
+    assert {item["status"] for item in report_data["ocr_results"]} == {"unavailable", "completed"}
 
     # After explicit confirmation of the OCR candidate, the next run reaches the
     # vehicle-lookup and pricing stages.
@@ -987,10 +1003,52 @@ def test_workflow_endpoint_preserves_successful_stages_when_one_ocr_fails(workfl
     assert continued_body["stages"]["report"]["status"] == "available"
 
 
+def test_workflow_ocr_runs_on_every_distinct_uploaded_photo_and_is_idempotent_on_retry(
+    workflow_client, monkeypatch
+):
+    monkeypatch.setattr("app.api.v1.workflow.settings.vehicle_lookup_enabled", False)
+    client = workflow_client
+    assessment_id, image_ids = _create_workflow_assessment_with_images(client, image_count=3)
+
+    class CountingOCR:
+        provider_name = "mock_ocr"
+
+        def __init__(self):
+            self.calls = 0
+
+        def recognize(self, *_args):
+            self.calls += 1
+            return OCRRecognition("RJ45CA1879", 0.98)
+
+    ocr = CountingOCR()
+    app.dependency_overrides[get_ocr_client] = lambda: ocr
+
+    first = client.post(
+        f"/api/v1/assessments/{assessment_id}/workflow",
+        json={"image_ids": image_ids},
+    )
+    assert first.status_code == 200
+    # Every uploaded photo is independently considered for OCR.
+    assert ocr.calls == 3
+    assert first.json()["stages"]["ocr"]["status"] == "available"
+    assert len(first.json()["stages"]["ocr"]["result"]) == 3
+
+    second = client.post(
+        f"/api/v1/assessments/{assessment_id}/workflow",
+        json={"image_ids": image_ids},
+    )
+    assert second.status_code == 200
+    # Re-running the workflow does not reprocess already-completed photos, so
+    # retry does not create uncontrolled duplicate OCR processing.
+    assert ocr.calls == 3
+
+
 def test_workflow_endpoint_marks_unconfigured_providers_unavailable(workflow_client):
     assessment_id, image_ids = _create_workflow_assessment_with_images(workflow_client)
 
     class UnavailableDamage:
+        provider_name = "yolo11m_unavailable"
+
         def detect(self, _content, _extension):
             raise DamageWorkerUnavailable("model unavailable")
 
@@ -999,7 +1057,13 @@ def test_workflow_endpoint_marks_unconfigured_providers_unavailable(workflow_cli
     app.dependency_overrides[get_price_provider] = lambda: None
     response = workflow_client.post(
         f"/api/v1/assessments/{assessment_id}/workflow",
-        json={"image_ids": image_ids, "vehicle": _price_vehicle_payload()},
+        json={
+            "image_ids": image_ids,
+            # OCR is explicitly requested for the selected image so the
+            # unconfigured provider path is exercised.
+            "ocr_image_id": image_ids[0],
+            "vehicle": _price_vehicle_payload(),
+        },
     )
 
     assert response.status_code == 200

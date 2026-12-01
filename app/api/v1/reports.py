@@ -40,6 +40,10 @@ from app.llm.report import (
     report_data_hash,
 )
 from app.pricing.condition import assess_condition, pricing_decision
+from app.pricing.price_perspective import build_price_perspective
+from app.pricing.demo_repair import compute_demo_repair_allowance
+from app.damage.intelligence import build_damage_intelligence
+from app.damage.repair_estimate_workflow import build_indicative_repair_estimates
 from app.schemas.reports import AssessmentReportResponse
 from app.vehicle_lookup.aggregate import build_normalized_vehicle_record
 
@@ -690,6 +694,46 @@ def _market_section(
         }
 
 
+def _build_indicative_repair_estimates_section(
+    damage_findings: list[DamageFinding],
+    assessment_details: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Additive ``indicative_repair_estimate`` section (M-B.17).
+
+    Builds one damage-intelligence block per finding (reusing the same block
+    builder as ``damage_intelligence``) and runs the estimator workflow over
+    them. Component identity is taken from the finding's stored ``component``
+    field when present; it is never inferred. The repair-vs-replacement
+    decision has no source yet, so it is left as ``None`` -> the estimator
+    returns ``unavailable`` with a machine-readable reason. All output is
+    labelled ``indicative`` and is kept separate from resale valuation and
+    damage severity.
+    """
+    blocks = [
+        build_damage_intelligence(finding, None)
+        for finding in damage_findings
+    ]
+    components = [
+        getattr(finding, "component", None)
+        for finding in damage_findings
+    ]
+    vehicle = None
+    if isinstance(assessment_details, dict):
+        vehicle = {
+            key: assessment_details.get(key)
+            for key in ("make", "model", "variant", "year", "manufacturing_year")
+        }
+        if not vehicle.get("make") or not vehicle.get("model"):
+            vehicle = None
+    estimates = build_indicative_repair_estimates(
+        damage_intelligence_blocks=blocks,
+        vehicle=vehicle,
+        components=components,
+        repair_or_replacement=None,
+    )
+    return [estimate.model_dump(mode="json") for estimate in estimates]
+
+
 def _build_report_data(
     assessment: VehicleAssessment,
     images: list[UploadedImage],
@@ -701,6 +745,7 @@ def _build_report_data(
     pricing_workflow_state: dict[str, Any] | None = None,
     vehicle_lookup_workflow_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+
     image_ids = {image.id for image in images}
     latest_ocr_by_image: dict[UUID, OCRResult] = {}
     for result in sorted(
@@ -740,6 +785,10 @@ def _build_report_data(
     for finding in damage_findings:
         if finding.image_id is not None:
             findings_by_image.setdefault(finding.image_id, []).append(finding)
+
+    image_metadata_by_id: dict[UUID, dict[str, Any] | None] = {}
+    for image in images:
+        image_metadata_by_id[image.id] = image.image_metadata
 
     latest_damage_scans: dict[UUID, EvidenceRecord] = {}
     latest_eligibility_scans: dict[UUID, EvidenceRecord] = {}
@@ -991,6 +1040,24 @@ def _build_report_data(
             item["amount"] = None
             item["lower_bound"] = None
             item["upper_bound"] = None
+
+    demo_findings = [
+        {
+            "image_id": str(finding.image_id) if finding.image_id else None,
+            "damage_type": finding.damage_type,
+            "severity": finding.severity,
+            "confidence": finding.confidence,
+        }
+        for finding in damage_findings
+    ]
+    price_perspective = build_price_perspective(
+        seller_asking_price_inr=assessment.asking_price_inr,
+        model_estimated_price_inr=(
+            latest_estimate.amount if latest_estimate is not None else None
+        ),
+        demo_repair_allowance=compute_demo_repair_allowance(demo_findings),
+        valuation_withheld=not deterministic_pricing["pricing_eligible"],
+    )
     report_data = {
         "assessment": {
             "id": str(assessment.id),
@@ -1128,9 +1195,21 @@ def _build_report_data(
             }
             for finding in damage_findings
         ],
+        "damage_intelligence": [
+            build_damage_intelligence(
+                finding,
+                image_metadata_by_id.get(finding.image_id) if finding.image_id else None,
+            )
+            for finding in damage_findings
+        ],
+        "indicative_repair_estimate": _build_indicative_repair_estimates_section(
+            damage_findings,
+            assessment_details,
+        ),
         "price_estimates": report_price_estimates,
         "condition_assessment": condition_assessment,
         "pricing_decision": deterministic_pricing,
+        "price_perspective": price_perspective,
         "market_valuation": market_valuation,
         "limitations": [_DAMAGE_COMPLETION_LIMITATION],
     }
@@ -1429,6 +1508,54 @@ def generate_assessment_report(
     return _generate_assessment_report_snapshot(assessment_id, db, market_provider)
 
 
+def _attempt_llm_narrative(
+    report_data: dict[str, Any],
+    *,
+    retries: int,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Generate an LLM narrative with bounded retries.
+
+    Returns ``(narrative, status)``. ``generate_llm_narrative`` never raises;
+    it returns ``None`` for any provider/validation/decode failure, so each
+    retry is a fresh provider attempt. Status metadata never includes secrets.
+    """
+    attempts = 0
+    last_error = None
+    while attempts <= retries:
+        attempts += 1
+        try:
+            narrative = generate_llm_narrative(report_data)
+        except Exception as exc:  # defensive: generator already swallows errors
+            last_error = type(exc).__name__
+            narrative = None
+        if narrative is not None:
+            return narrative, {"status": "generated", "attempts": attempts}
+    return None, {
+        "status": "unavailable",
+        "attempts": attempts,
+        "reason": last_error or "no_valid_structured_output",
+    }
+
+
+def _sanitized_llm_provider() -> str:
+    """Return a short, safe provider identifier derived from the base URL.
+
+    Never expose the full endpoint URL, query string, or embedded credentials.
+    """
+    try:
+        parsed = urlsplit(settings.llm_base_url or "")
+        labels = [p for p in (parsed.hostname or "").lower().split(".") if p]
+    except Exception:
+        labels = []
+    if not labels:
+        return "unknown"
+    known = {"groq", "openai", "anthropic", "together", "mistral", "cohere", "azure", "google"}
+    for label in reversed(labels):
+        if label in known:
+            return label
+    return labels[-2] if len(labels) >= 2 else labels[0]
+
+
 def _generate_assessment_report_snapshot(
     assessment_id: UUID,
     db: Session,
@@ -1505,14 +1632,38 @@ def _generate_assessment_report_snapshot(
             if report is not None and isinstance(report.report_data, dict):
                 previous_narrative = report.report_data.get("llm_narrative")
                 previous_hash = report.report_data.get("llm_narrative_input_hash")
+            llm_generation = {
+                "provider": _sanitized_llm_provider(),
+                "model": settings.llm_model,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
             if previous_hash == current_hash and previous_narrative is not None:
                 report_data["llm_narrative"] = previous_narrative
+                llm_generation.update({"status": "reused", "attempts": 0})
+                report_data["llm_narrative_input_hash"] = current_hash
             else:
-                narrative = generate_llm_narrative(report_data)
+                narrative, gen_status = _attempt_llm_narrative(
+                    report_data, retries=settings.llm_max_retries
+                )
+                llm_generation.update(gen_status)
                 if narrative is not None:
                     report_data["llm_narrative"] = narrative.model_dump()
+                    # Success: record that the narrative corresponds to the
+                    # current evidence, so identical future snapshots reuse it.
+                    report_data["llm_narrative_input_hash"] = current_hash
+                elif previous_narrative is not None:
+                    # Preserve the last validated narrative when a regeneration
+                    # attempt fails rather than erasing an existing report. Keep
+                    # the previous input hash so the next request retries instead
+                    # of falsely reusing the preserved narrative.
+                    report_data["llm_narrative"] = previous_narrative
+                    report_data["llm_narrative_input_hash"] = previous_hash
+                    llm_generation["reason"] = (
+                        (llm_generation.get("reason") or "regeneration_failed")
+                        + "; previous validated narrative preserved"
+                    )
+            report_data["llm_generation"] = llm_generation
             _enforce_pricing_decision_in_narrative(report_data)
-            report_data["llm_narrative_input_hash"] = current_hash
             report_data = _normalize_legacy_damage_report(report_data)
             if report is None:
                 report = AssessmentReport(assessment_id=assessment_id)

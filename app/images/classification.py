@@ -50,6 +50,39 @@ def _image_dimensions(content: bytes) -> tuple[int, int]:
         return int(image.width), int(image.height)
 
 
+def read_image_dimensions(content: bytes) -> tuple[int, int] | None:
+    """Return ``(width, height)`` of the original image, or ``None`` if
+    the bytes are not a decodable image. Never raises.
+    """
+    try:
+        return _image_dimensions(content)
+    except (OSError, UnidentifiedImageError, ValueError):
+        return None
+
+
+DIMENSION_METADATA_KEY = "image_dimensions"
+
+
+def attach_image_dimensions(image: Any, content: bytes) -> bool:
+    """Persist the original image pixel dimensions into ``image_metadata``.
+
+    The dimensions are read from the *original uploaded bytes*, never from a
+    resized inference image. Existing metadata fields are preserved. Returns
+    ``True`` when dimensions were stored, ``False`` if the image could not be
+    decoded (the image record is left untouched).
+    """
+    dims = read_image_dimensions(content)
+    if dims is None:
+        return False
+    width, height = dims
+    if width <= 0 or height <= 0:
+        return False
+    metadata = dict(getattr(image, "image_metadata", None) or {})
+    metadata[DIMENSION_METADATA_KEY] = {"width": width, "height": height}
+    image.image_metadata = metadata
+    return True
+
+
 def _ocr_texts(ocr_results: Iterable[Any] | None) -> list[str]:
     texts: list[str] = []
     for result in ocr_results or []:

@@ -31,7 +31,9 @@
         ><a href="#/lookup">Vehicle Lookup</a
         ><a href="#/inspect">Your review</a>
       </nav>
-      <a class="header-action" href="#/inspect">Inspect a car <span aria-hidden="true">↗</span></a>
+      <a class="header-action" href="#/inspect"
+        >Inspect a car <span aria-hidden="true">↗</span></a
+      >
     </header>
 
     <main>
@@ -172,7 +174,12 @@
                 A few clear angles are a good place to begin.
               </p>
               <label class="upload-zone" id="upload-zone" for="photo-input">
-                <input id="photo-input" type="file" accept="image/jpeg,image/png,image/webp" multiple aria-describedby="upload-help" />
+                <input
+                  id="photo-input"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp" multiple
+                  aria-describedby="upload-help"
+                />
                 <span class="upload-art" aria-hidden="true"
                   ><span class="upload-ring"
                     ><svg viewBox="0 0 24 24">
@@ -522,7 +529,11 @@
                 aria-describedby="lookup-message"
               />
             </label>
-            <button class="start-button lookup-button" id="lookup-button" type="submit">
+            <button
+              class="start-button lookup-button"
+              id="lookup-button"
+              type="submit"
+            >
               <span>Search vehicle</span>
               <span class="button-arrow" aria-hidden="true">↗</span>
             </button>
@@ -537,7 +548,11 @@
               hidden
             ></div>
           </form>
-          <div id="lookup-results" class="lookup-results" aria-live="polite"></div>
+          <div
+            id="lookup-results"
+            class="lookup-results"
+            aria-live="polite"
+          ></div>
         </section>
       </div>
 
@@ -759,6 +774,9 @@
         <button class="start-button" type="submit">
           <span>Continue to Inspection</span
           ><span class="button-arrow" aria-hidden="true">↗</span>
+        </button>
+        <button class="quiet-link" type="button" id="registration-skip">
+          Skip for now
         </button>
       </form>
     </dialog>

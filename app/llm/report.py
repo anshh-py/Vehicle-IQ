@@ -1,8 +1,11 @@
 import hashlib
 import json
+import logging
 from typing import Any
 
 from app.llm.client import LLMClient, LLMError, get_llm_client
+
+logger = logging.getLogger(__name__)
 from app.llm.schemas import LLMReportNarrative
 
 
@@ -128,8 +131,42 @@ def build_llm_prompt(report_data: dict[str, Any]) -> tuple[str, str]:
     return system_prompt, user_prompt
 
 
+# Operationally volatile, non-evidential fields that are re-populated each
+# time a report snapshot is built (valuation run timestamps, market freshness
+# diagnostics, observability counters, and per-listing retrieval timestamps).
+# They do not affect the narrative and must not invalidate the input hash when
+# identical assessment evidence is re-serialized.
+_VOLATILE_HASH_KEYS = frozenset({
+    "valuation_date",
+    "data_freshness_days",
+    "maximum_listing_age_days",
+    "freshness_threshold_days",
+    "refresh_status",
+    "data_origin",
+    "search_observability",
+    "retrieved_at",
+})
+
+
+def _strip_volatile_hash_fields(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile_hash_fields(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_HASH_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_hash_fields(item) for item in value]
+    return value
+
+
 def report_data_hash(report_data: dict[str, Any]) -> str:
-    payload = {key: value for key, value in report_data.items() if key not in {"llm_narrative", "llm_narrative_input_hash"}}
+    payload = {
+        key: value
+        for key, value in report_data.items()
+        if key not in {"llm_narrative", "llm_narrative_input_hash"}
+    }
+    payload = _strip_volatile_hash_fields(payload)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
@@ -213,6 +250,34 @@ def _grounded_market_explanation(market: Any) -> str:
     return "Market valuation is unavailable; no comparable-market price range was inferred."
 
 
+def _extract_json_object(raw: str) -> Any:
+    """Return the first JSON object from model output.
+
+    Tolerates providers that wrap the JSON in Markdown code fences or prepend
+    prose. Returns ``None`` when no JSON object can be located.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        # Drop a leading/trailing fenced block (```json ... ```).
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    candidate = text[start:end + 1]
+    try:
+        return json.loads(candidate)
+    except Exception:
+        return None
+
+
 def generate_llm_narrative(
     report_data: dict[str, Any],
     *,
@@ -221,12 +286,24 @@ def generate_llm_narrative(
 ) -> LLMReportNarrative | None:
     llm_client = client if client is not None else get_llm_client()
     if llm_client is None or not llm_client.enabled:
+        logger.info(
+            "AI narrative generation skipped: LLM disabled or not configured "
+            "(enabled=%s).",
+            bool(llm_client) and llm_client.enabled,
+        )
         return None
     system_prompt, user_prompt = build_llm_prompt(report_data)
     try:
         raw = llm_client.complete_json(system_prompt, user_prompt, timeout_seconds=timeout_seconds)
-        narrative = LLMReportNarrative.model_validate_json(raw)
-    except (LLMError, ValueError, TypeError):
+        payload = _extract_json_object(raw)
+        if payload is None:
+            raise ValueError("no_json_object_in_response")
+        narrative = LLMReportNarrative.model_validate(payload)
+    except (LLMError, ValueError, TypeError) as exc:
+        logger.warning(
+            "AI narrative generation failed (%s); returning no narrative.",
+            type(exc).__name__,
+        )
         return None
 
     damage_findings = report_data.get("damage_findings") or []

@@ -606,10 +606,10 @@ def test_report_retrieval_normalizes_legacy_damage_status_and_narrative(report_a
     assert retrieved.status_code == 200
     report_data = retrieved.json()["report_data"]
     assert report_data["stages"]["damage_detection"]["status"] == "completed_with_findings"
-    assert report_data["llm_narrative"]["detected_damage_explanation"] == (
-        "The model returned damage findings in the supplied images: dent. "
-        "These are model-generated findings, not confirmed physical damage."
-    )
+    damage_text = report_data["llm_narrative"]["detected_damage_explanation"]
+    assert "dent" in damage_text
+    assert "model-generated findings" in damage_text
+    assert "not confirmed physical damage" in damage_text
 
 
 def test_regeneration_refreshes_one_report_without_duplicates(report_api):

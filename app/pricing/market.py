@@ -15,6 +15,10 @@ YEAR_TOLERANCE = 3
 MILEAGE_TOLERANCE_FRACTION = Decimal("0.15")
 MILEAGE_TOLERANCE_FLOOR_KM = 5_000
 MIN_RAW_LISTINGS_FOR_OUTLIER_FILTERING = 7
+# Maximum absolute difference (INR) between a comparable listing's advertised
+# asking price and the subject vehicle's reference price for the listing to be
+# accepted as a useful comparison.
+MAX_PRICE_SPREAD_INR = Decimal("100000")
 
 
 class MarketProviderError(Exception):
@@ -293,6 +297,7 @@ def calculate_market_comparables(
     criteria: MarketVehicleCriteria,
     *,
     valuation_date: datetime | None = None,
+    reference_price_inr: Decimal | None = None,
 ) -> MarketComparableResult:
     """Prefer high-relevance, year-compatible evidence; use unknown fuel only to fill an evidence shortage."""
     now = valuation_date or datetime.now(timezone.utc)
@@ -352,6 +357,19 @@ def calculate_market_comparables(
                 }
             )
         )
+
+    if reference_price_inr is not None and candidates:
+        # Comparable listings must be within a fixed absolute asking-price spread
+        # of the subject vehicle's reference price to be useful comparisons.
+        # This is the subject-price spread gate (independent of the later
+        # distribution-based outlier filter).
+        filtered_candidates = []
+        for item in candidates:
+            if abs(item.advertised_price_inr - reference_price_inr) <= MAX_PRICE_SPREAD_INR:
+                filtered_candidates.append(item)
+            else:
+                reject("price_spread_outlier")
+        candidates = filtered_candidates
 
     if candidates:
         target_fuel = _key(criteria.fuel_type)

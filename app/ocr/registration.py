@@ -197,11 +197,31 @@ def build_registration_ocr_assessment(ocr_results: list[dict[str, Any]]) -> dict
         selected = None
         confidence = None
 
+    # The highest-confidence completed read that produced the selected candidate
+    # (used to identify the source photo for the confirmation UI).
+    selected_evidence: dict[str, Any] | None = None
+    if selected is not None:
+        contributing = [
+            item for item in candidates
+            if item.get("normalized_candidate") == selected
+        ]
+        scored = sorted(
+            contributing,
+            key=lambda item: (
+                _confidence(item.get("confidence")) or -1.0,
+                str(item.get("image_id") or ""),
+            ),
+            reverse=True,
+        )
+        if scored:
+            selected_evidence = scored[0]
+
     return {
         "status": status,
         "normalized_candidate": selected,
         "confidence": confidence,
         "minimum_confidence": REGISTRATION_OCR_MIN_CONFIDENCE,
+        "source_image_id": selected_evidence.get("image_id") if selected_evidence else None,
         "raw_evidence": evidence,
         "note": (
             "OCR provides an unverified candidate only. Confirm the registration number "

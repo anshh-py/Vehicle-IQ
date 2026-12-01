@@ -13,7 +13,12 @@ from app.core.config import settings
 from app.db.models import UploadedImage, VehicleAssessment
 from app.db.session import get_db
 from app.images.validation import InvalidImageError, inspect_image
-from app.images.classification import IMAGE_TYPES, classify_image, store_classification
+from app.images.classification import (
+    IMAGE_TYPES,
+    attach_image_dimensions,
+    classify_image,
+    store_classification,
+)
 from app.schemas.images import UploadedImageResponse
 from app.storage.images import ImageContentUnavailable, read_image_content
 
@@ -90,6 +95,19 @@ def upload_assessment_image(
     digest = hashlib.sha256(content).hexdigest()
 
     try:
+        # Idempotent upload: if the identical image content was already uploaded
+        # for this assessment, return the existing record instead of creating a
+        # duplicate row (which previously inflated report photo counts).
+        existing_image = db.scalar(
+            select(UploadedImage).where(
+                UploadedImage.assessment_id == assessment.id,
+                UploadedImage.sha256 == digest,
+            )
+        )
+        if existing_image is not None:
+            db.refresh(existing_image)
+            return _image_response(existing_image)
+
         image = UploadedImage(
             assessment_id=assessment.id,
             storage_provider="postgresql",
@@ -102,6 +120,7 @@ def upload_assessment_image(
             sha256=digest,
             captured_at=None,
         )
+        attach_image_dimensions(image, content)
         if image_type is not None:
             store_classification(
                 image,

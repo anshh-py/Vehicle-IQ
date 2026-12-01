@@ -129,9 +129,10 @@ def _provider_model_name(provider: DamageProvider) -> str:
     providers (e.g. Gradio) carry their own accurate identity via an optional
     ``model_name`` attribute, falling back to a stable derived identifier.
     """
-    if provider.provider_name == IsolatedDamageProvider.provider_name:
+    provider_name = getattr(provider, "provider_name", None)
+    if provider_name == IsolatedDamageProvider.provider_name:
         return MODEL_NAME
-    return getattr(provider, "model_name", f"external:{provider.provider_name}")
+    return getattr(provider, "model_name", f"external:{provider_name or 'unknown'}")
 
 
 def _existing_findings(

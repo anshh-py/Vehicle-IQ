@@ -21,11 +21,17 @@ class AssessmentWorkflowRequest(BaseModel):
 
     image_ids: list[UUID] = Field(min_length=1, max_length=10)
     vehicle: WorkflowVehicleInput | None = None
+    # OCR auto-runs on every uploaded image during the workflow. This optional
+    # field is accepted for backwards compatibility with earlier clients; when
+    # provided it must be one of the uploaded image_ids.
+    ocr_image_id: UUID | None = None
 
     @model_validator(mode="after")
     def image_ids_must_be_unique(self) -> "AssessmentWorkflowRequest":
         if len(set(self.image_ids)) != len(self.image_ids):
             raise ValueError("image_ids must not contain duplicates")
+        if self.ocr_image_id is not None and self.ocr_image_id not in self.image_ids:
+            raise ValueError("ocr_image_id must be one of the uploaded image_ids")
         return self
 
 

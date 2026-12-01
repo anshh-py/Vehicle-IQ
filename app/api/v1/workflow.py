@@ -540,8 +540,44 @@ def run_assessment_workflow(
             status_code=500,
             detail="Unable to save manually supplied vehicle specifications.",
         ) from None
-    if manual_registration is None:
-        for image_id in payload.image_ids:
+    # When a manual registration is already on file it is authoritative; OCR is
+    # not required and is skipped to avoid needless work and potential conflicts
+    # (the manual identity fallback is preserved).
+    if manual_registration is not None:
+        stages["ocr"] = WorkflowStageResult(
+            status="skipped",
+            result=[],
+            errors=[WorkflowStageError(
+                code="ocr_not_requested",
+                detail="A manual registration was supplied; OCR was skipped.",
+            )],
+        )
+    else:
+        # OCR auto-runs on every uploaded image during the workflow. Each photo
+        # is processed independently so a failure on one image does not stop OCR
+        # on the remaining images. Images that already have a completed OCR
+        # result are skipped (idempotent) to avoid duplicate processing on
+        # re-upload or retry. The single-image OCR endpoint ("Extract text
+        # again") remains available as a manual retry/debug action.
+        try:
+            existing_ocr_rows = db.scalars(
+                select(OCRResult).where(
+                    OCRResult.assessment_id == assessment_id,
+                    OCRResult.result_type == "image_ocr",
+                )
+            ).all()
+            completed_ocr_image_ids = {
+                row.image_id for row in existing_ocr_rows
+                if row.status == "completed" and row.image_id is not None
+            }
+        except SQLAlchemyError:
+            completed_ocr_image_ids = set()
+
+        pending_ocr_image_ids = [
+            image_id for image_id in payload.image_ids
+            if image_id not in completed_ocr_image_ids
+        ]
+        for image_id in pending_ocr_image_ids:
             try:
                 result = recognize_assessment_image(
                     assessment_id=assessment_id,
@@ -558,11 +594,6 @@ def run_assessment_workflow(
             status=ocr_status,
             result=ocr_results,
             errors=ocr_errors,
-        )
-    else:
-        stages["ocr"] = WorkflowStageResult(
-            status="skipped",
-            result=[],
         )
 
     try:

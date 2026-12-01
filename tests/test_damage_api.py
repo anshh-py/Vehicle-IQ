@@ -497,14 +497,14 @@ def test_batch_damage_empty_detection_is_success_without_fabricated_findings(
     assert report.status_code == 200
     assert report.json()["report_data"]["stages"]["damage_detection"]["status"] == "completed_no_findings"
     assert report.json()["report_data"]["stages"]["damage_detection"]["image_results"][0]["status"] == "completed_no_findings"
-    assert report.json()["report_data"]["llm_narrative"]["detected_damage_explanation"] == (
-        "No damage was detected in the supplied images. This does not establish "
-        "that the vehicle is damage-free."
-    )
-    assert report.json()["report_data"]["llm_narrative"]["overall_condition_summary"] == (
-        "No damage was detected in the supplied images. This does not establish "
-        "that the vehicle is damage-free."
-    )
+    damage_text = report.json()["report_data"]["llm_narrative"]["detected_damage_explanation"]
+    condition_text = report.json()["report_data"]["llm_narrative"]["overall_condition_summary"]
+    assert "No damage was detected in the supplied images." in damage_text
+    assert "does not establish" in damage_text
+    assert "damage-free" in damage_text
+    assert "completed scan" in damage_text
+    assert "No damage was detected in the supplied images." in condition_text
+    assert "damage-free" in condition_text
 
 
 def test_batch_damage_continues_after_corrupt_image_and_inference_failure(tmp_path):

@@ -36,15 +36,15 @@ Vehicle IQ brings together vehicle registration data, uploaded photographs, OCR,
 
 A user creates an assessment, provides available vehicle and seller details, and uploads vehicle photographs. The backend runs the configured assessment stages and builds a report from the evidence each stage actually returns.
 
-| Capability | Role in the assessment |
-|---|---|
-| Registration lookup | Retrieves provider-reported vehicle information when configured |
-| OCR | Extracts text candidates from uploaded images; OCR is not treated as identity proof |
-| Damage inference | Runs the configured image-inference worker when available |
-| Price estimation | Produces a research estimate using the tracked XGBoost model |
-| Market discovery | Finds and validates relevant nationwide advertised listings through Tavily |
-| AI narrative | Optionally converts structured evidence into a buyer-oriented explanation using a Groq-compatible LLM |
-| Report persistence | Stores assessment and report data in PostgreSQL |
+| Capability          | Role in the assessment                                                                                |
+| ------------------- | ----------------------------------------------------------------------------------------------------- |
+| Registration lookup | Retrieves provider-reported vehicle information when configured                                       |
+| OCR                 | Extracts text candidates from uploaded images; OCR is not treated as identity proof                   |
+| Damage inference    | Runs the configured image-inference worker when available                                             |
+| Price estimation    | Produces a research estimate using the tracked XGBoost model                                          |
+| Market discovery    | Finds and validates relevant nationwide advertised listings through Tavily                            |
+| AI narrative        | Optionally converts structured evidence into a buyer-oriented explanation using a Groq-compatible LLM |
+| Report persistence  | Stores assessment and report data in PostgreSQL                                                       |
 
 The report distinguishes user inputs, provider-reported facts, OCR output, model estimates, market advertisements, and AI-generated interpretation. Missing or failed integrations should be represented as unavailable or failed—not silently treated as successful evidence.
 
@@ -176,18 +176,18 @@ The AI narrative is an explanation of available evidence, not an independent sou
 
 ## Technology stack
 
-| Area | Technologies |
-|---|---|
-| Frontend | HTML, CSS, vanilla JavaScript |
-| Backend | Python, FastAPI, Uvicorn |
-| API/data validation | Pydantic, Pydantic Settings |
-| Database and ORM | PostgreSQL, SQLAlchemy, Alembic |
-| Machine learning | XGBoost, scikit-learn, pandas, joblib |
-| LLM integration | Groq-compatible API, HTTPX, structured JSON output |
-| Market research | Tavily search adapter and listing validation |
-| Image processing | Pillow, PaddleOCR, Hugging Face Gradio integration |
-| Testing | pytest |
-| Deployment | Vercel frontend, Render backend, PostgreSQL hosted separately |
+| Area                | Technologies                                                  |
+| ------------------- | ------------------------------------------------------------- |
+| Frontend            | HTML, CSS, vanilla JavaScript                                 |
+| Backend             | Python, FastAPI, Uvicorn                                      |
+| API/data validation | Pydantic, Pydantic Settings                                   |
+| Database and ORM    | PostgreSQL, SQLAlchemy, Alembic                               |
+| Machine learning    | XGBoost, scikit-learn, pandas, joblib                         |
+| LLM integration     | Groq-compatible API, HTTPX, structured JSON output            |
+| Market research     | Tavily search adapter and listing validation                  |
+| Image processing    | Pillow, PaddleOCR, Hugging Face Gradio integration            |
+| Testing             | pytest                                                        |
+| Deployment          | Vercel frontend, Render backend, PostgreSQL hosted separately |
 
 **Note:** Redis is not currently integrated in the checked-in implementation. LangSmith is also not currently integrated in this repository. LangSearch appears as an auxiliary discovery helper; Tavily is the market-discovery adapter used by the assessment report workflow.
 
@@ -320,43 +320,43 @@ See `DEPLOYMENT.md` for deployment-specific details.
 
 The application loads settings from the root `.env` file through `app/core/config.py`. `.env.example` is the starting point; keep real credentials out of Git.
 
-| Variable | Purpose |
-|---|---|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `APP_ENV` | Application environment and production safety behavior |
-| `API_ACCESS_TOKEN` | Bearer token for protected API access; required in production according to the app configuration |
-| `API_RATE_LIMIT_PER_MINUTE` | API rate limit |
-| `MAX_IMAGE_UPLOAD_BYTES` | Maximum allowed image upload size |
-| `MAX_EXTERNAL_RESPONSE_BYTES` | Maximum accepted external response size |
-| `TAVILY_API_KEY` | Enables Tavily market discovery |
-| `TAVILY_TIMEOUT_SECONDS` | Tavily request timeout |
-| `TAVILY_RESULT_LIMIT` | Tavily search result limit |
-| `LLM_ENABLED` | Enables or disables AI narrative generation |
-| `LLM_API_KEY` | Groq-compatible API key |
-| `LLM_BASE_URL` | LLM API base URL; Groq-compatible default is configured in the app |
-| `LLM_MODEL` | Model identifier sent to the configured LLM endpoint |
-| `LLM_TIMEOUT_SECONDS` | LLM request timeout |
-| `LANGSEARCH_API_KEY` | Optional auxiliary LangSearch discovery helper |
-| `OCR_SERVICE_PROVIDER` | OCR provider selection |
-| `OCR_GRADIO_SPACE_URL` | Gradio OCR endpoint |
-| `OCR_GRADIO_MODE` | Gradio OCR mode |
-| `OCR_TIMEOUT_SECONDS` | OCR request timeout |
-| `OCR_SERVICE_URL` | Legacy direct OCR service URL |
-| `OCR_PADDLE_DETECTION_MODEL_DIR` | Local PaddleOCR detection model directory |
-| `OCR_PADDLE_RECOGNITION_MODEL_DIR` | Local PaddleOCR recognition model directory |
-| `DAMAGE_INFERENCE_PYTHON` | Python executable for isolated damage inference |
-| `DAMAGE_CHECKPOINT_PATH` | Damage model checkpoint path |
-| `DAMAGE_INFERENCE_TIMEOUT_SECONDS` | Damage inference timeout |
-| `PRICE_MODEL_PATH` | Optional override for the XGBoost model artifact |
-| `VEHICLE_LOOKUP_ENABLED` | Enables the optional registration provider |
-| `VEHICLE_LOOKUP_BASE_URL` | Registration provider base URL |
-| `VEHICLE_LOOKUP_TIMEOUT_SECONDS` | Registration provider timeout |
-| `CHALLAN_LOOKUP_ENABLED` | Enables optional challan lookup |
-| `CHALLAN_LOOKUP_BASE_URL` | Challan provider base URL |
-| `CHALLAN_LOOKUP_TIMEOUT_SECONDS` | Challan provider timeout |
-| `FASTAG_LOOKUP_ENABLED` | Enables optional FASTag lookup |
-| `FASTAG_LOOKUP_BASE_URL` | FASTag provider base URL |
-| `FASTAG_LOOKUP_TIMEOUT_SECONDS` | FASTag provider timeout |
+| Variable                           | Purpose                                                                                          |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`                     | PostgreSQL connection string                                                                     |
+| `APP_ENV`                          | Application environment and production safety behavior                                           |
+| `API_ACCESS_TOKEN`                 | Bearer token for protected API access; required in production according to the app configuration |
+| `API_RATE_LIMIT_PER_MINUTE`        | API rate limit                                                                                   |
+| `MAX_IMAGE_UPLOAD_BYTES`           | Maximum allowed image upload size                                                                |
+| `MAX_EXTERNAL_RESPONSE_BYTES`      | Maximum accepted external response size                                                          |
+| `TAVILY_API_KEY`                   | Enables Tavily market discovery                                                                  |
+| `TAVILY_TIMEOUT_SECONDS`           | Tavily request timeout                                                                           |
+| `TAVILY_RESULT_LIMIT`              | Tavily search result limit                                                                       |
+| `LLM_ENABLED`                      | Enables or disables AI narrative generation                                                      |
+| `LLM_API_KEY`                      | Groq-compatible API key                                                                          |
+| `LLM_BASE_URL`                     | LLM API base URL; Groq-compatible default is configured in the app                               |
+| `LLM_MODEL`                        | Model identifier sent to the configured LLM endpoint                                             |
+| `LLM_TIMEOUT_SECONDS`              | LLM request timeout                                                                              |
+| `LANGSEARCH_API_KEY`               | Optional auxiliary LangSearch discovery helper                                                   |
+| `OCR_SERVICE_PROVIDER`             | OCR provider selection                                                                           |
+| `OCR_GRADIO_SPACE_URL`             | Gradio OCR endpoint                                                                              |
+| `OCR_GRADIO_MODE`                  | Gradio OCR mode                                                                                  |
+| `OCR_TIMEOUT_SECONDS`              | OCR request timeout                                                                              |
+| `OCR_SERVICE_URL`                  | Legacy direct OCR service URL                                                                    |
+| `OCR_PADDLE_DETECTION_MODEL_DIR`   | Local PaddleOCR detection model directory                                                        |
+| `OCR_PADDLE_RECOGNITION_MODEL_DIR` | Local PaddleOCR recognition model directory                                                      |
+| `DAMAGE_INFERENCE_PYTHON`          | Python executable for isolated damage inference                                                  |
+| `DAMAGE_CHECKPOINT_PATH`           | Damage model checkpoint path                                                                     |
+| `DAMAGE_INFERENCE_TIMEOUT_SECONDS` | Damage inference timeout                                                                         |
+| `PRICE_MODEL_PATH`                 | Optional override for the XGBoost model artifact                                                 |
+| `VEHICLE_LOOKUP_ENABLED`           | Enables the optional registration provider (GB Systems)                                          |
+| `VEHICLE_LOOKUP_BASE_URL`          | Registration provider base URL (default: GB Systems `/api/vehicle.php`)                          |
+| `VEHICLE_LOOKUP_TIMEOUT_SECONDS`   | Registration provider timeout                                                                    |
+| `CHALLAN_LOOKUP_ENABLED`           | Enables optional challan lookup                                                                  |
+| `CHALLAN_LOOKUP_BASE_URL`          | Challan provider base URL                                                                        |
+| `CHALLAN_LOOKUP_TIMEOUT_SECONDS`   | Challan provider timeout                                                                         |
+| `FASTAG_LOOKUP_ENABLED`            | Enables optional FASTag lookup                                                                   |
+| `FASTAG_LOOKUP_BASE_URL`           | FASTag provider base URL                                                                         |
+| `FASTAG_LOOKUP_TIMEOUT_SECONDS`    | FASTag provider timeout                                                                          |
 
 Some variables are only relevant to optional integrations. Check `.env.example` and `app/core/config.py` for the exact defaults and current configuration behavior. Do not assume a provider is active just because its variable is present.
 
@@ -366,38 +366,38 @@ The primary API is versioned under `/api/v1`.
 
 ### Assessment lifecycle
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `POST` | `/api/v1/assessments` | Create an assessment |
-| `GET` | `/api/v1/assessments` | List assessments |
-| `GET` | `/api/v1/assessments/{assessment_id}` | Retrieve an assessment |
+| Method  | Endpoint                              | Purpose                |
+| ------- | ------------------------------------- | ---------------------- |
+| `POST`  | `/api/v1/assessments`                 | Create an assessment   |
+| `GET`   | `/api/v1/assessments`                 | List assessments       |
+| `GET`   | `/api/v1/assessments/{assessment_id}` | Retrieve an assessment |
 | `PATCH` | `/api/v1/assessments/{assessment_id}` | Update assessment data |
 
 ### Images and OCR
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `POST` | `/api/v1/assessments/{assessment_id}/images` | Upload an image |
-| `GET` | `/api/v1/assessments/{assessment_id}/images` | List assessment images |
-| `GET` | `/api/v1/assessments/{assessment_id}/images/{image_id}/content` | Retrieve image content |
-| `POST` | `/api/v1/assessments/{assessment_id}/images/{image_id}/ocr` | Run OCR on an image |
+| Method | Endpoint                                                        | Purpose                |
+| ------ | --------------------------------------------------------------- | ---------------------- |
+| `POST` | `/api/v1/assessments/{assessment_id}/images`                    | Upload an image        |
+| `GET`  | `/api/v1/assessments/{assessment_id}/images`                    | List assessment images |
+| `GET`  | `/api/v1/assessments/{assessment_id}/images/{image_id}/content` | Retrieve image content |
+| `POST` | `/api/v1/assessments/{assessment_id}/images/{image_id}/ocr`     | Run OCR on an image    |
 
 ### Vehicle lookup and services
 
-| Method | Endpoint | Purpose |
-|---|---|---|
-| `POST` | `/api/v1/assessments/{assessment_id}/registration-number` | Save a manual registration number |
-| `POST` | `/api/v1/assessments/{assessment_id}/ocr-results/{ocr_result_id}/registration-lookup` | Run registration lookup from an OCR result |
-| `POST` | `/api/v1/assessments/{assessment_id}/ocr-results/{ocr_result_id}/vehicle-services` | Query optional challan and FASTag providers |
+| Method | Endpoint                                                                              | Purpose                                     |
+| ------ | ------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `POST` | `/api/v1/assessments/{assessment_id}/registration-number`                             | Save a manual registration number           |
+| `POST` | `/api/v1/assessments/{assessment_id}/ocr-results/{ocr_result_id}/registration-lookup` | Run registration lookup from an OCR result  |
+| `POST` | `/api/v1/assessments/{assessment_id}/ocr-results/{ocr_result_id}/vehicle-services`    | Query optional challan and FASTag providers |
 
 ### Pricing, workflow, and reports
 
-| Method | Endpoint | Purpose |
-|---|---|---|
+| Method | Endpoint                                              | Purpose                            |
+| ------ | ----------------------------------------------------- | ---------------------------------- |
 | `POST` | `/api/v1/assessments/{assessment_id}/price-estimates` | Generate a research price estimate |
-| `POST` | `/api/v1/assessments/{assessment_id}/workflow` | Run the assessment workflow |
-| `POST` | `/api/v1/assessments/{assessment_id}/report` | Generate a report snapshot |
-| `GET` | `/api/v1/assessments/{assessment_id}/report` | Retrieve the stored report |
+| `POST` | `/api/v1/assessments/{assessment_id}/workflow`        | Run the assessment workflow        |
+| `POST` | `/api/v1/assessments/{assessment_id}/report`          | Generate a report snapshot         |
+| `GET`  | `/api/v1/assessments/{assessment_id}/report`          | Retrieve the stored report         |
 
 The workflow endpoint coordinates the configured stages and records their actual outcomes. Optional stages may be unavailable depending on credentials, provider health, input completeness, or model availability.
 

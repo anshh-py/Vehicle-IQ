@@ -82,11 +82,19 @@ class Settings(BaseSettings):
     fastag_lookup_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
     llm_api_key: SecretStr | None = None
     llm_base_url: str = "https://api.groq.com/openai/v1"
-    llm_model: str = "openai/gpt-oss-20b"
+    # Default provider model. ``openai/gpt-oss-20b`` is blocked at the org
+    # level on the configured Groq account (403 model_permission_blocked_org);
+    # ``openai/gpt-oss-120b`` is the verified-available JSON-capable model.
+    # Override at runtime with the LLM_MODEL environment variable.
+    llm_model: str = "openai/gpt-oss-120b"
     llm_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
     market_listings_source_path: Path | None = None
     market_listings_source_format: str | None = None
-    llm_enabled: bool = False
+    # AI narrative generation is gated by the presence of a configured provider
+    # API key (see ``llm_api_key``). ``llm_enabled`` defaults to ``True`` so a
+    # key alone enables generation; set ``LLM_ENABLED=false`` to force-disable.
+    llm_enabled: bool = True
     price_model_path: Path = PROJECT_ROOT / "models" / "vehicle_iq_price_model.joblib"
 
     model_config = SettingsConfigDict(

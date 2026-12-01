@@ -35,6 +35,7 @@ def test_startup_logs_model_asset_presence_without_loading_paddle(tmp_path, monk
     assert len(messages) == 2
     assert "model=PP-OCRv5_mobile_det" in messages[0]
     assert "inference_json_or_pdmodel=True, ready=True" in messages[0]
+    assert "inference_pdmodel=False" in messages[0]
     assert "model=en_PP-OCRv5_mobile_rec" in messages[1]
     assert "directory_exists=True" in messages[1]
     assert "inference_yml=False" in messages[1]
@@ -66,8 +67,11 @@ def test_model_initialization_logs_exception_class_without_exception_message(
 
     client = PaddleOCRLocalClient(detection, recognition)
     with caplog.at_level(logging.ERROR, logger="app.ocr.client"):
-        with pytest.raises(OCRServiceUnavailable, match="RuntimeError"):
+        with pytest.raises(OCRServiceUnavailable, match="RuntimeError") as excinfo:
             client._get_model_entry()
 
     assert "exception_class=RuntimeError" in caplog.text
     assert "sensitive upstream detail" not in caplog.text
+    # The original exception must be retained as the cause so the root
+    # failure is not discarded behind the generic service-unavailable error.
+    assert isinstance(excinfo.value.__cause__, RuntimeError)

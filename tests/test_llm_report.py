@@ -134,35 +134,15 @@ def test_no_client_returns_none(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "findings", "expected"),
-    [
-        (
-            "completed_with_findings",
-            [{"damage_type": "dent"}],
-            "The model returned damage findings in the supplied images: dent. "
-            "These are model-generated findings, not confirmed physical damage.",
-        ),
-        (
-            "completed_no_findings",
-            [],
-            "No damage was detected in the supplied images. This does not establish "
-            "that the vehicle is damage-free.",
-        ),
-        (
-            "unavailable",
-            [],
-            "Damage inspection was unavailable for the supplied images. No conclusion "
-            "about damage can be drawn.",
-        ),
-        (
-            "failed",
-            [],
-            "Damage inspection failed before it could be completed. No conclusion "
-            "about damage can be drawn from the supplied images.",
-        ),
-    ],
+    "status",
+    ["completed_with_findings", "completed_no_findings", "unavailable", "failed"],
 )
-def test_damage_narrative_matches_inspection_status(status, findings, expected):
+def test_damage_narrative_matches_inspection_status(status):
+    findings = (
+        [{"damage_type": "dent", "confidence": 0.92}]
+        if status == "completed_with_findings"
+        else []
+    )
     payload = {
         "vehicle_overview": "Vehicle.",
         "overall_condition_summary": "Review the supplied evidence.",
@@ -187,9 +167,33 @@ def test_damage_narrative_matches_inspection_status(status, findings, expected):
         client=FakeClient(),
     )
 
-    assert narrative.detected_damage_explanation == expected
-    if status == "completed_no_findings":
-        assert narrative.overall_condition_summary == expected
-        assert "damage-free" in narrative.overall_condition_summary
-    elif status in {"unavailable", "failed"}:
-        assert "No conclusion about damage" in narrative.overall_condition_summary
+    damage = narrative.detected_damage_explanation
+    condition = narrative.overall_condition_summary
+
+    if status == "completed_with_findings":
+        # Detailed damage analysis must never claim confirmed physical damage.
+        assert "model-generated findings" in damage
+        assert "not confirmed physical damage" in damage
+        assert "dent" in damage
+        assert "Finding 1" in damage
+        assert "92%" in damage  # model confidence rendered for the cited finding
+        assert "1 model finding(s)" in condition
+        assert "not confirmed physical damage" in condition
+    elif status == "completed_no_findings":
+        # A completed scan with no detections is distinguished from an unavailable scan.
+        assert "No damage was detected in the supplied images." in damage
+        assert "damage-free" in damage
+        assert "completed scan" in damage
+        assert "did not run" in damage
+        assert "No damage was detected in the supplied images." in condition
+        assert "damage-free" in condition
+    elif status == "unavailable":
+        assert "Damage inspection was unavailable" in damage
+        assert "unassessed" in damage
+        assert "Damage inspection was unavailable" in condition
+        assert "no AI-derived condition signal" in condition
+    else:  # failed
+        assert "failed before it could be completed" in damage
+        assert "conclusion about damage" in damage
+        assert "failed before it could be completed" in condition
+        assert "not a clean bill of health" in condition
